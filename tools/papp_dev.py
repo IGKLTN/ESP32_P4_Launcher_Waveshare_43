@@ -12,6 +12,7 @@ over USB-Serial-JTAG or, on the Elecrow AIO, its CH340 UART bridge.
   python tools/papp_dev.py get /sd/data/x.txt local.txt
   python tools/papp_dev.py rm /sd/apps/hello/hello.papp
   python tools/papp_dev.py run /sd/apps/hello/hello.papp [args...]
+  python tools/papp_dev.py run-ram build/apps/hello/hello.papp [args...]
   python tools/papp_dev.py stop [--grace 2000]
   python tools/papp_dev.py status | crash | crash-clear | reboot
   python tools/papp_dev.py shot [screen.png]
@@ -54,6 +55,7 @@ AUTH = 0x04
 LS, STAT, MKDIR, RM, RENAME = 0x10, 0x11, 0x12, 0x13, 0x14
 PUT_BEGIN, PUT_DATA, PUT_END, GET = 0x20, 0x21, 0x22, 0x28
 RUN, STOP, STATUS = 0x30, 0x31, 0x32
+RAM_BEGIN, RAM_DATA, RAM_END, RAM_ABORT = 0x33, 0x34, 0x35, 0x36
 REBOOT, CRASH, CRASH_CLEAR, BOOTLOG = 0x40, 0x41, 0x42, 0x43
 NET, DISPLAY, BT, C6, SETUP = 0x52, 0x53, 0x54, 0x55, 0x56
 SHOT, INPUT = 0x50, 0x51
@@ -317,6 +319,53 @@ class DevLink:
         if progress:
             print(f"\r  {remote}: {len(data):,} bytes in {dt:.1f}s ({len(data) / dt / 1024:.0f} KB/s)",
                   file=sys.stderr)
+
+    def run_ram(self, local, args=(), progress=True):
+        """Stream a PAPP2 into launcher PSRAM and execute without an SD write."""
+        size = os.path.getsize(local)
+        if not size:
+            raise DevLinkError("PAPP file is empty")
+        name = os.path.basename(local).encode("utf-8")
+        if not name or len(name) > 95 or b"\0" in name:
+            raise DevLinkError("PAPP filename must be 1–95 UTF-8 bytes")
+        if size > 32 * 1024 * 1024:
+            raise DevLinkError("PAPP exceeds the 32 MiB RAM-run limit")
+
+        crc = 0
+        with open(local, "rb") as f:
+            while True:
+                block = f.read(CHUNK)
+                if not block:
+                    break
+                crc = zlib.crc32(block, crc)
+        crc &= 0xFFFFFFFF
+        t0 = time.time()
+        try:
+            self.request(RAM_BEGIN, struct.pack("<II", size, crc) + name + b"\0", timeout=15.0)
+            sent = 0
+            with open(local, "rb") as f:
+                while True:
+                    block = f.read(CHUNK)
+                    if not block:
+                        break
+                    self.request(RAM_DATA, block, timeout=30.0)
+                    sent += len(block)
+                    if progress:
+                        pct = min(100, sent * 100 // size)
+                        print(f"\r  RAM: {pct:3d}%", end="", file=sys.stderr, flush=True)
+            argv = b"".join(a.encode("utf-8") + b"\0" for a in args)
+            result = self.request(RAM_END, argv, timeout=60.0).decode("utf-8", "replace")
+        except Exception:
+            try:
+                self.request(RAM_ABORT, timeout=2.0)
+            except DevLinkError:
+                pass
+            raise
+        if progress:
+            dt = max(time.time() - t0, 1e-3)
+            print(f"\r  RAM: {size:,} bytes streamed in {dt:.1f}s ({size / dt / 1024:.0f} KB/s)",
+                  file=sys.stderr)
+        return result
 
     def shot(self):
         """Returns (landscape_width, landscape_height, rgb888 bytes) of the visible screen."""
@@ -610,6 +659,8 @@ def main():
     p = sub.add_parser("put"); p.add_argument("local"); p.add_argument("remote")
     p = sub.add_parser("get"); p.add_argument("remote"); p.add_argument("local")
     p = sub.add_parser("run"); p.add_argument("path"); p.add_argument("args", nargs="*")
+    p = sub.add_parser("run-ram", help="stream a PAPP2 into PSRAM and run it without SD-card storage")
+    p.add_argument("file"); p.add_argument("args", nargs="*")
     p = sub.add_parser("stop"); p.add_argument("--grace", type=int, default=2000)
     sub.add_parser("status")
     p = sub.add_parser("crash"); p.add_argument("--elf", help="app ELF to symbolize the crash with")
@@ -724,6 +775,8 @@ def main():
         elif c == "run":
             payload = args.path.encode() + b"\0" + b"".join(a.encode() + b"\0" for a in args.args)
             print(dl.request(RUN, payload, timeout=15.0).decode())
+        elif c == "run-ram":
+            print(dl.run_ram(args.file, args.args))
         elif c == "stop":
             print(dl.request(STOP, struct.pack("<I", args.grace)).decode())
         elif c == "status":

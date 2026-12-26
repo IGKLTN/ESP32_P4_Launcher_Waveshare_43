@@ -96,6 +96,33 @@ static char     s_put_path[160];
 static uint32_t s_put_size, s_put_crc, s_put_done, s_put_crc_run;
 static dl_transport_t s_put_transport;
 
+/* A DevLink RAM-run never writes the received PAPP to removable storage. */
+#define DL_RAM_RUN_MAX_BYTES (32u * 1024u * 1024u)
+static uint8_t *s_ram_image;
+static char s_ram_name[96];
+static uint32_t s_ram_size, s_ram_crc, s_ram_done, s_ram_crc_run;
+static int64_t s_ram_last_us;
+static dl_transport_t s_ram_transport;
+
+static void ram_abort(void)
+{
+    heap_caps_free(s_ram_image);
+    s_ram_image = NULL;
+    s_ram_name[0] = 0;
+    s_ram_size = s_ram_crc = s_ram_done = s_ram_crc_run = 0;
+    s_ram_last_us = 0;
+    s_ram_transport = DL_TRANSPORT_SERIAL;
+}
+
+static void ram_expire_serial(void)
+{
+    if (!s_dispatch_lock || xSemaphoreTake(s_dispatch_lock, 0) != pdTRUE) return;
+    if (s_ram_image && s_ram_transport == DL_TRANSPORT_SERIAL &&
+        esp_timer_get_time() - s_ram_last_us > 30 * 1000 * 1000LL)
+        ram_abort();
+    xSemaphoreGive(s_dispatch_lock);
+}
+
 /* ── Framing ────────────────────────────────────────────────────────────── */
 
 static bool serial_host_alive(void)
@@ -556,6 +583,109 @@ static void h_put_end(uint16_t seq)
     reply_str(DL_PUT_END, seq, "ok");
 }
 
+static void h_ram_begin(uint16_t seq, const uint8_t *p, uint32_t len)
+{
+    if (s_ram_image && s_ram_transport != s_reply_transport) {
+        reply_err(DL_RAM_BEGIN, seq, "a RAM-run transfer is active on another connection");
+        return;
+    }
+    ram_abort();
+    if (len < 10) { reply_err(DL_RAM_BEGIN, seq, "bad RAM-run request"); return; }
+    if (lx_app_state() != LX_APP_IDLE) {
+        reply_err(DL_RAM_BEGIN, seq, "stop the running app before RAM-run");
+        return;
+    }
+    uint32_t size, crc;
+    memcpy(&size, p, sizeof(size));
+    memcpy(&crc, p + 4, sizeof(crc));
+    const char *name = (const char *)p + 8;
+    size_t name_len = strnlen(name, len - 8);
+    if (!size || size > DL_RAM_RUN_MAX_BYTES || name_len == 0 || name_len >= sizeof(s_ram_name) ||
+        name_len == len - 8 || strchr(name, '/') || strchr(name, '\\')) {
+        reply_err(DL_RAM_BEGIN, seq, "invalid size or display name (maximum PAPP is 32 MiB)");
+        return;
+    }
+    s_ram_image = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_ram_image) {
+        reply_err(DL_RAM_BEGIN, seq, "not enough free PSRAM for the streamed PAPP");
+        return;
+    }
+    memcpy(s_ram_name, name, name_len + 1);
+    s_ram_size = size;
+    s_ram_crc = crc;
+    s_ram_done = 0;
+    s_ram_crc_run = 0;
+    s_ram_transport = s_reply_transport;
+    s_ram_last_us = esp_timer_get_time();
+    reply_str(DL_RAM_BEGIN, seq, "ready");
+}
+
+static void h_ram_data(uint16_t seq, const uint8_t *p, uint32_t len)
+{
+    if (!s_ram_image || s_ram_transport != s_reply_transport) {
+        reply_err(DL_RAM_DATA, seq, "no RAM-run transfer on this connection");
+        return;
+    }
+    if (esp_timer_get_time() - s_ram_last_us > 30 * 1000 * 1000LL) {
+        ram_abort();
+        reply_err(DL_RAM_DATA, seq, "RAM-run transfer expired");
+        return;
+    }
+    if (!len || s_ram_done + len > s_ram_size) {
+        ram_abort();
+        reply_err(DL_RAM_DATA, seq, "invalid or excess RAM-run data");
+        return;
+    }
+    memcpy(s_ram_image + s_ram_done, p, len);
+    s_ram_crc_run = lx_crc32(s_ram_crc_run, p, len);
+    s_ram_done += len;
+    s_ram_last_us = esp_timer_get_time();
+    reply(DL_RAM_DATA, seq, &s_ram_done, sizeof(s_ram_done));
+}
+
+static void h_ram_end(uint16_t seq, const uint8_t *p, uint32_t len)
+{
+    if (!s_ram_image || s_ram_transport != s_reply_transport) {
+        reply_err(DL_RAM_END, seq, "no RAM-run transfer on this connection");
+        return;
+    }
+    if (s_ram_done != s_ram_size || s_ram_crc_run != s_ram_crc) {
+        ram_abort();
+        reply_err(DL_RAM_END, seq, "RAM-run size or CRC verification failed");
+        return;
+    }
+    const char *args[16];
+    int argc = 0;
+    const char *s = (const char *)p;
+    const char *end = (const char *)p + len;
+    while (s < end && *s && argc < 16) {
+        size_t left = (size_t)(end - s);
+        size_t arg_len = strnlen(s, left);
+        if (arg_len == left) {
+            ram_abort();
+            reply_err(DL_RAM_END, seq, "unterminated RAM-run argument");
+            return;
+        }
+        args[argc++] = s;
+        s += arg_len + 1;
+    }
+    char path[sizeof(s_ram_name) + 12];
+    snprintf(path, sizeof(path), "/devlink/%s", s_ram_name);
+    void *image = s_ram_image;
+    size_t image_size = s_ram_size;
+    s_ram_image = NULL;             /* lx_app_launch_memory takes ownership */
+    s_ram_name[0] = 0;
+    s_ram_size = s_ram_crc = s_ram_done = s_ram_crc_run = 0;
+    s_ram_last_us = 0;
+    s_ram_transport = DL_TRANSPORT_SERIAL;
+
+    char err[160] = "";
+    if (lx_app_launch_memory(path, image, image_size, argc, args, err, sizeof(err)) == ESP_OK)
+        reply_str(DL_RAM_END, seq, "started");
+    else
+        reply_err(DL_RAM_END, seq, "%s", err);
+}
+
 static void h_get(uint16_t seq, const uint8_t *p, uint32_t len)
 {
     if (len < 9) { reply_err(DL_GET, seq, "bad request"); return; }
@@ -836,6 +966,17 @@ static void dispatch(uint8_t type, uint16_t seq, uint8_t *p, uint32_t len)
     case DL_PUT_END:   h_put_end(seq); break;
     case DL_GET:       h_get(seq, p, len); break;
     case DL_RUN:       h_run(seq, p, len); break;
+    case DL_RAM_BEGIN: h_ram_begin(seq, p, len); break;
+    case DL_RAM_DATA:  h_ram_data(seq, p, len); break;
+    case DL_RAM_END:   h_ram_end(seq, p, len); break;
+    case DL_RAM_ABORT:
+        if (s_ram_image && s_ram_transport != s_reply_transport)
+            reply_err(type, seq, "RAM-run transfer belongs to another connection");
+        else {
+            ram_abort();
+            reply_str(type, seq, "ok");
+        }
+        break;
     case DL_STOP: {
         uint32_t grace = 2000;
         if (len >= 4) memcpy(&grace, p, 4);
@@ -949,6 +1090,8 @@ static void handle_frame(dl_transport_t transport, uint8_t type, uint16_t seq,
 {
     xSemaphoreTake(s_dispatch_lock, portMAX_DELAY);
     s_reply_transport = transport;
+    if (s_ram_image && esp_timer_get_time() - s_ram_last_us > 30 * 1000 * 1000LL)
+        ram_abort();
     if (s_storage_restart) {
         reply_err(type, seq, "restarting for USB storage");
     } else if (!crc_ok && !(transport == DL_TRANSPORT_TCP && !tcp_authenticated())) {
@@ -1024,9 +1167,17 @@ static void devlink_task(void *arg)
         /* Sync on the two start-of-frame bytes */
         uint8_t c;
 #if CONFIG_LX_DEVLINK_UART
-        if (uart_read_bytes(DEVLINK_UART, &c, 1, portMAX_DELAY) != 1 || c != DL_SOF0) continue;
+        if (uart_read_bytes(DEVLINK_UART, &c, 1, pdMS_TO_TICKS(250)) != 1) {
+            ram_expire_serial();
+            continue;
+        }
+        if (c != DL_SOF0) continue;
 #else
-        if (usb_serial_jtag_read_bytes(&c, 1, portMAX_DELAY) != 1 || c != DL_SOF0) continue;
+        if (usb_serial_jtag_read_bytes(&c, 1, pdMS_TO_TICKS(250)) != 1) {
+            ram_expire_serial();
+            continue;
+        }
+        if (c != DL_SOF0) continue;
 #endif
         if (!read_exact(&c, 1, RX_TIMEOUT_MS) || c != DL_SOF1) continue;
         hdr[0] = DL_SOF0; hdr[1] = DL_SOF1;
@@ -1068,6 +1219,7 @@ static void tcp_disconnect(int fd)
     xSemaphoreGive(s_tcp_tx_lock);
     xSemaphoreTake(s_dispatch_lock, portMAX_DELAY);
     if (s_put_f && s_put_transport == DL_TRANSPORT_TCP) put_abort();
+    if (s_ram_image && s_ram_transport == DL_TRANSPORT_TCP) ram_abort();
     xSemaphoreGive(s_dispatch_lock);
     s_last_tcp_host_us = -HOST_ALIVE_US;
 }
