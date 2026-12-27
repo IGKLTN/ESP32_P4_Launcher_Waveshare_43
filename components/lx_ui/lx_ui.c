@@ -15,6 +15,7 @@
 #include "nvs.h"
 #include "bsp.h"
 #include "lx_zip.h"
+#include "lx_cfg.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -35,9 +36,8 @@ static const char *TAG = "lx_ui";
 /* Paths are capped at PATH_LEN on purpose; a longer one is cut, not overflowed */
 #pragma GCC diagnostic ignored "-Wformat-truncation"
 
-#define DATA_DIR      "/sd/launcher"
-#define FAV_FILE      DATA_DIR "/favorites.txt"
-#define RECENT_FILE   DATA_DIR "/recent.txt"
+#define FAV_FILE      "favorites.txt"      /* in <volume>/launcher: data_path */
+#define RECENT_FILE   "recent.txt"
 #define MAX_RECENT    50
 #define MAX_ENTRIES   8192
 #define PATH_LEN      256
@@ -121,10 +121,24 @@ static void lines_free(lines_t *l)
     memset(l, 0, sizeof(*l));
 }
 
-static void lines_load(lines_t *l, const char *path)
+/* launcher/<file> on the SD card, else on a USB drive */
+static bool data_path(const char *file, bool write, char *out, size_t size)
+{
+    char vol[8];
+    if (!lx_volume(vol, sizeof(vol))) return false;
+    if (write) {
+        snprintf(out, size, "%s/launcher", vol);
+        mkdir(out, 0775);
+    }
+    snprintf(out, size, "%s/launcher/%s", vol, file);
+    return true;
+}
+
+static void lines_load(lines_t *l, const char *file)
 {
     lines_free(l);
-    FILE *f = fopen(path, "rb");
+    char path[32];
+    FILE *f = data_path(file, false, path, sizeof(path)) ? fopen(path, "rb") : NULL;
     if (!f) return;
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
@@ -158,13 +172,13 @@ static int lines_find(const lines_t *l, const char *s)
     return -1;
 }
 
-/* Rewrites `path` as: [first] + every line of l except `drop`, at most max lines. */
-static void lines_write(const lines_t *l, const char *path, const char *first, const char *drop, int max)
+/* Rewrites `file` as: [first] + every line of l except `drop`, at most max lines. */
+static void lines_write(const lines_t *l, const char *file, const char *first, const char *drop, int max)
 {
-    mkdir(DATA_DIR, 0775);
-    FILE *f = fopen(path, "wb");
+    char path[32];
+    FILE *f = data_path(file, true, path, sizeof(path)) ? fopen(path, "wb") : NULL;
     if (!f) {
-        ESP_LOGW(TAG, "cannot write %s", path);
+        ESP_LOGW(TAG, "cannot write %s", file);
         return;
     }
     int n = 0;
@@ -241,7 +255,7 @@ static void pretty(const char *name, bool is_dir, char *out, size_t len)
 
 static const char *const TAB_NAME[TAB_COUNT] = { "All", "Favorites", "Recent" };
 
-enum { E_DIR = 1, E_SAVE_KNOWN = 2, E_SAVE = 4 };
+enum { E_DIR = 1, E_SAVE_KNOWN = 2, E_SAVE = 4, E_HIDE = 8 };
 
 typedef struct {
     const char *name;            /* TAB_ALL: file name; other tabs: full path */
@@ -463,6 +477,73 @@ static void select_name(const char *name)
         if (strcmp(base_name(S.ents[S.view[i]].name), name) == 0) { S.sel = i; return; }
 }
 
+static bool has_ext(const char *name, const char *ext)
+{
+    const char *dot = strrchr(name, '.');
+    return dot && strcasecmp(dot, ext) == 0;
+}
+
+/* Marks (E_HIDE) the entries named n (a path: its last part counts) */
+static void hide_named(const char *n, size_t len)
+{
+    for (size_t i = len; i > 0; i--)
+        if (n[i - 1] == '/' || n[i - 1] == '\\') { len -= i; n += i; break; }
+    if (!len) return;
+    for (int i = 0; i < S.n; i++)
+        if (!(S.ents[i].flags & E_DIR) && strlen(S.ents[i].name) == len &&
+            strncasecmp(S.ents[i].name, n, len) == 0)
+            S.ents[i].flags |= E_HIDE;
+}
+
+/* One game, one line: a disc image's track files (Game.cue -> its FILE lines, and Game.bin/.img,
+ * which emulators open when the cue's own name is stale) and the discs of an .m3u playlist are
+ * left out of TAB_ALL's folder when the .cue/.m3u beside them is listed */
+static void hide_parts(void)
+{
+    char path[PATH_LEN], line[300];
+    int n = S.n;
+    for (int i = 0; i < n; i++) {
+        const char *name = S.ents[i].name;
+        bool cue = has_ext(name, ".cue"), m3u = has_ext(name, ".m3u");
+        if ((S.ents[i].flags & E_DIR) || (!cue && !m3u)) continue;
+        if (cue) {
+            const char *dot = strrchr(name, '.');
+            snprintf(line, sizeof(line), "%.*s.bin", (int)(dot - name), name);
+            hide_named(line, strlen(line));
+            snprintf(line, sizeof(line), "%.*s.img", (int)(dot - name), name);
+            hide_named(line, strlen(line));
+        }
+        snprintf(path, sizeof(path), "%s/%s", S.dir, name);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        for (int k = 0; k < 200 && fgets(line, sizeof(line), f); k++) {
+            char *p = line, *e;
+            while (*p == ' ' || *p == '\t' || *p == '\xef' || *p == '\xbb' || *p == '\xbf') p++;
+            if (cue) {
+                if (strncasecmp(p, "FILE", 4) != 0 || (p[4] != ' ' && p[4] != '\t')) continue;
+                p += 5;
+                while (*p == ' ' || *p == '\t') p++;
+                if (*p == '"') { p++; e = strchr(p, '"'); }
+                else e = strpbrk(p, " \t\r\n");
+                if (e) hide_named(p, e - p);
+            } else {
+                if (*p == '#') continue;
+                e = p + strcspn(p, "\r\n");
+                while (e > p && (e[-1] == ' ' || e[-1] == '\t')) e--;
+                hide_named(p, e - p);
+            }
+        }
+        fclose(f);
+    }
+    int k = 0;
+    for (int i = 0; i < S.n; i++) {
+        bool hide = S.ents[i].flags & E_HIDE;
+        S.ents[i].flags &= ~E_HIDE;
+        if (!hide) S.ents[k++] = S.ents[i];
+    }
+    S.n = k;
+}
+
 static void load_tab(void)
 {
     S.n = 0;
@@ -506,6 +587,7 @@ static void load_tab(void)
             }
         }
         for (int i = 0; i < S.n; i++) S.ents[i].name = S.pool + S.ents[i].off;
+        if (!s_real_names && !(S.on_usb && usb.present && !usb.mounted)) hide_parts();
     } else {
         const lines_t *l = S.tab == TAB_FAV ? &S.favs : &S.recents;
         size_t rl = strlen(S.root);
@@ -586,7 +668,7 @@ static bool drive_switch_ok(void)
 
 /* "/sd/roms/nes" <-> "/usb/roms/nes" (or "/usb" when the drive has no such folder) */
 static void names_reload(void);
-static void switch_drive(void)
+static void drive_set(void)
 {
     char r[PATH_LEN];
     if (S.on_usb) {
@@ -601,6 +683,11 @@ static void switch_drive(void)
     S.on_usb = !S.on_usb;
     snprintf(S.root, sizeof(S.root), "%s", r);
     snprintf(S.dir, sizeof(S.dir), "%s", r);
+}
+
+static void switch_drive(void)
+{
+    drive_set();
     S.tab = TAB_ALL;
     S.search[0] = 0;
     S.sel = S.top = S.off = 0;
@@ -1458,6 +1545,12 @@ int lx_ui_pick_file(const papp_pick_cfg_t *cfg, papp_pick_result_t *out, volatil
     snprintf(S.dir, sizeof(S.dir), "%s", S.root);
     if (!strncmp(S.root, "/sd", 3) && (S.root[3] == 0 || S.root[3] == '/'))
         snprintf(S.sd_root, sizeof(S.sd_root), "%s", S.root);
+    lx_usbdisk_info_t usb;
+    lx_usbdisk_info(&usb);
+    if (S.sd_root[0] && !bsp_sdcard_mounted() && usb.mounted) {     /* no card: start on the USB drive */
+        drive_set();
+        rl = strlen(S.root);
+    }
     input_reset();
     draw_loading("Loading...");
 

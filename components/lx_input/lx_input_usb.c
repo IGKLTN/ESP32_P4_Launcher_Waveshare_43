@@ -20,6 +20,13 @@
 #include "hal/usb_dwc_hal.h"
 #include "hal/usb_dwc_ll.h"
 #include "soc/usb_utmi_struct.h"
+
+/* The host port's DWC core: the P4's high-speed one, the S31's only one */
+#if CONFIG_IDF_TARGET_ESP32S31
+#define USB_HOST_HW   USB_OTGHS
+#else
+#define USB_HOST_HW   USB_DWC_HS
+#endif
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -73,7 +80,7 @@ static uint8_t s_utmi_fseop, s_utmi_lsie;   /* the PHY's own values, for high sp
  * the hub never answers its first request (found by NonaSuomy, PR #23). */
 static void usb_fs_only(void)
 {
-    usb_dwc_dev_t *hw = &USB_DWC_HS;
+    usb_dwc_dev_t *hw = &USB_HOST_HW;
     usb_dwc_ll_hcfg_set_fsls_supp_only(hw);
     hw->hcfg_reg.fslspclksel = 0;
     usb_dwc_hfir_reg_t hfir = { .val = hw->hfir_reg.val };
@@ -90,7 +97,7 @@ static void usb_fs_only(void)
 static void usb_hs_allowed(void)
 {
     if (!s_fs_applied) return;
-    usb_dwc_dev_t *hw = &USB_DWC_HS;
+    usb_dwc_dev_t *hw = &USB_HOST_HW;
     hw->hcfg_reg.fslssupp = 0;
     usb_dwc_hfir_reg_t hfir = { .val = hw->hfir_reg.val };
     hfir.hfirrldctrl = 0;
@@ -116,7 +123,7 @@ static void usb_port_speed_setup(void)
 static bool enum_filter(const usb_device_desc_t *desc, uint8_t *config)
 {
     if (desc->bDeviceClass == USB_CLASS_HUB) {
-        if (USB_DWC_HS.hprt_reg.prtspd == 0) {
+        if (USB_HOST_HW.hprt_reg.prtspd == 0) {
             ESP_LOGW(TAG, "high-speed hub %04x:%04x: the port goes to full speed for the devices behind it",
                      desc->idVendor, desc->idProduct);
             s_fs_mode = true;
@@ -136,9 +143,11 @@ static bool enum_filter(const usb_device_desc_t *desc, uint8_t *config)
 }
 #endif
 
+static void *s_hcd_port;            /* the port's handle in IDF's HCD, for port_power_retry */
 esp_err_t __real_hcd_port_command(void *port, int command);
 esp_err_t __wrap_hcd_port_command(void *port, int command)
 {
+    s_hcd_port = port;
 #if CONFIG_USB_HOST_HUBS_SUPPORTED
     if (command == 0) usb_port_speed_setup();       /* POWER_ON */
     esp_err_t e = __real_hcd_port_command(port, command);
@@ -829,6 +838,26 @@ static void hid_task(void *arg)
     }
 }
 
+/* The port could not be powered on again. With the USB library 1.7.0 (ESP32-S31) a refused hub is freed before the
+ * power-off; the disconnect that follows puts the port into its recovery state, but the library finds no device for it
+ * and never recovers the port: it stays dead. usb_lib_task tries on, and after a second (the library has handled all it
+ * had, its own recovery would assert after ours) recovers the port itself. hcd_port_recover (private hcd.h) does
+ * nothing unless the port is in that state with no pipe or event left. */
+esp_err_t hcd_port_recover(void *port);
+static bool s_port_off;
+static TickType_t s_port_off_tick;
+
+static void port_power_retry(void)
+{
+    if (usb_host_lib_set_root_port_power(true) != ESP_OK) {
+        if (!s_hcd_port || xTaskGetTickCount() - s_port_off_tick < pdMS_TO_TICKS(1000)) return;
+        if (hcd_port_recover(s_hcd_port) != ESP_OK || usb_host_lib_set_root_port_power(true) != ESP_OK) return;
+    }
+    s_port_off = false;
+    ESP_LOGI(TAG, "USB root port powered on again after %d ms",
+             (int)pdTICKS_TO_MS(xTaskGetTickCount() - s_port_off_tick));
+}
+
 static void port_power_cycle(void)
 {
     esp_err_t power_err = usb_host_lib_set_root_port_power(false);
@@ -836,7 +865,10 @@ static void port_power_cycle(void)
         vTaskDelay(pdMS_TO_TICKS(250));
         power_err = usb_host_lib_set_root_port_power(true);
     }
-    if (power_err != ESP_OK) ESP_LOGW(TAG, "USB root-port power cycle failed: %s", esp_err_to_name(power_err));
+    s_port_off = power_err != ESP_OK;
+    s_port_off_tick = xTaskGetTickCount();
+    if (power_err != ESP_OK) ESP_LOGW(TAG, "USB root-port power cycle failed: %s, trying again", esp_err_to_name(power_err));
+    else ESP_LOGI(TAG, "USB root port power-cycled after all devices were freed");
 }
 
 #if CONFIG_USB_HOST_HUBS_SUPPORTED
@@ -872,7 +904,7 @@ static void usb_lib_task(void *arg)
             if (s_cycle_port) {
                 s_cycle_port = false;
                 s_fs_since = xTaskGetTickCount();
-            } else if (s_fs_mode && !USB_DWC_HS.hprt_reg.prtconnsts &&
+            } else if (s_fs_mode && !USB_HOST_HW.hprt_reg.prtconnsts &&
                        (!s_fs_fallback_pending ||
                         xTaskGetTickCount() - s_fs_since > pdMS_TO_TICKS(5000))) {
                 s_fs_fallback_pending = false;
@@ -884,8 +916,7 @@ static void usb_lib_task(void *arg)
              * another physical disconnect. Power-cycle it after the device tree
              * has been fully released so a hub reconnect can enumerate again. */
             port_power_cycle();
-            ESP_LOGI(TAG, "USB root port power-cycled after all devices were freed");
-        }
+        } else if (s_port_off) port_power_retry();
 #if CONFIG_USB_HOST_HUBS_SUPPORTED
         else if (s_cycle_port && xTaskGetTickCount() - s_cycle_tick > pdMS_TO_TICKS(500)) {
             /* A high-speed hub was turned away: power the port off; the ALL_FREE that
@@ -907,8 +938,10 @@ esp_err_t lx_input_usb_start(void)
 #endif
     s_connect_q = xQueueCreate(8, sizeof(hid_host_device_handle_t));
     s_restart_q = xQueueCreate(8, sizeof(hid_host_device_handle_t));
-    /* USB host events (also a Bluetooth dongle's): above lwIP (18), a Wi-Fi download must not hold them up */
-    if (xTaskCreatePinnedToCore(usb_lib_task, "usb_host", 4096, xTaskGetCurrentTaskHandle(), 19, NULL, 0) != pdPASS)
+    /* USB host events (also a Bluetooth dongle's): above lwIP (18), a Wi-Fi download must not hold them up.
+     * Core 1, with the USB interrupt (usb_host_install allocates it on this task's core): apps run their main
+     * loop on core 0, and a pad's reports cost time there (an XInput pad: ~8 % of core 0 on the v1.x 7") */
+    if (xTaskCreatePinnedToCore(usb_lib_task, "usb_host", 4096, xTaskGetCurrentTaskHandle(), 19, NULL, 1) != pdPASS)
         return ESP_ERR_NO_MEM;
     uint32_t err = ESP_ERR_TIMEOUT;
     xTaskNotifyWait(0, 0, &err, pdMS_TO_TICKS(3000));

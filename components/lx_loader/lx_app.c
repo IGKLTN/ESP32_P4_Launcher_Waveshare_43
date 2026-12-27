@@ -114,6 +114,9 @@ static char                      s_cur_path[128];
 static volatile uint32_t         s_run;          /* tags MSG_EXITED so a late one can't end the next run */
 static char                      s_handoff_path[128];
 static EXT_RAM_BSS_ATTR char     s_handoff_arg[256];
+/* UI v6 open_app_return: the app to restart, and its argument, when the hand-off target exits */
+static EXT_RAM_BSS_ATTR char     s_return_path[128];
+static EXT_RAM_BSS_ATTR char     s_return_arg[256];
 static char                      s_store_request_id[32];
 static bool                      s_handoff_pending;
 static char                      s_handoff_error[192]; /* a hand-off target that failed to start, for home */
@@ -246,7 +249,7 @@ static esp_err_t resolve_imports(app_t *a, char *err, size_t err_len)
 static void app_free(app_t *a)
 {
     if (!a) return;
-    if (a->exec)  esp_mmu_unmap(a->exec);
+    if (a->exec && a->exec != a->buf)  esp_mmu_unmap(a->exec);
     if (a->test_pad) esp_mmu_unmap(a->test_pad);
     if (a->test_pad_buf) heap_caps_free(a->test_pad_buf);
     if (a->buf)   heap_caps_free(a->buf);
@@ -278,13 +281,13 @@ static esp_err_t load_image(app_t *a, image_source_t *source, char *err, size_t 
      * otherwise right after SLOW in the same PSRAM block (correct, slower). */
     size_t fast_total = ALIGN_UP(h->fast_image_size + h->fast_bss_size, CACHE_LINE);
     size_t slow_total = ALIGN_UP(h->image_size + h->bss_size, CACHE_LINE);
-    if (fast_total && fast_total <= CONFIG_LX_APP_FAST_MAX_KB * 1024u)
+    if (fast_total && fast_total <= CONFIG_LX_APP_FAST_MAX_KB * 1024u && !lx_fast_refused(fast_total))
         a->fast_sram = heap_caps_aligned_alloc(CACHE_LINE, fast_total,
                                                MALLOC_CAP_EXEC | MALLOC_CAP_INTERNAL);   /* not 8BIT: heap refuses EXEC+8BIT */
     if (fast_total && !a->fast_sram)
         ESP_LOGW(TAG, "FAST region (%u B) goes to PSRAM: %s", (unsigned)fast_total,
                  fast_total > CONFIG_LX_APP_FAST_MAX_KB * 1024u ? "over CONFIG_LX_APP_FAST_MAX_KB"
-                                                                : "no executable internal SRAM free");
+                                                                : "too little internal SRAM free");
 
     a->alloc = ALIGN_UP(slow_total + (a->fast_sram ? 0 : fast_total), MMU_PAGE_SIZE);
     a->buf = heap_caps_aligned_alloc(MMU_PAGE_SIZE, a->alloc, MALLOC_CAP_SPIRAM);
@@ -306,9 +309,13 @@ static esp_err_t load_image(app_t *a, image_source_t *source, char *err, size_t 
 
     /* Relocations stream from the file in fixed-size batches; they need the
      * runtime base, so map the executable alias first. */
+    esp_err_t e = ESP_OK;
+#if LX_PSRAM_EXEC
+    a->exec = a->buf;           /* the heap's own mapping is executable */
+#else
     esp_paddr_t paddr = 0;
     mmu_target_t target = MMU_TARGET_PSRAM0;
-    esp_err_t e = esp_mmu_vaddr_to_paddr(a->buf, &paddr, &target);
+    e = esp_mmu_vaddr_to_paddr(a->buf, &paddr, &target);
     if (e != ESP_OK) return fail(err, err_len, e, "vaddr_to_paddr failed");
 #if CONFIG_LX_APP_TEST_BASE_SHIFT_PAGES > 0
     /* Occupy virtual space first so the exec alias lands at a different base */
@@ -328,6 +335,7 @@ static esp_err_t load_image(app_t *a, image_source_t *source, char *err, size_t 
         a->exec = NULL;
         return fail(err, err_len, e, "esp_mmu_map(exec) failed: %s", esp_err_to_name(e));
     }
+#endif
     a->fast_exec = a->fast_sram ? a->fast_sram : (uint8_t *)a->exec + slow_total;
 
     enum { BATCH = 512 };
@@ -527,7 +535,8 @@ static esp_err_t start_loaded_app(app_t *a, const char *path, int argc, const ch
 {
     const papp_manifest_t *mf = app_manifest(a);
     uint32_t stack = (mf && mf->main_stack) ? mf->main_stack : DEFAULT_STACK;
-    bool psram_stack = stack > MAX_INTERNAL_STACK || (mf && (mf->flags & PAPP_MF_STACK_PSRAM));
+    bool psram_stack = stack > MAX_INTERNAL_STACK || (mf && (mf->flags & PAPP_MF_STACK_PSRAM)) ||
+                       lx_stack_to_psram(stack);
     if (mf) ESP_LOGI(TAG, "app '%s' (%s) v%s, stack %lu (%s)", mf->name, mf->id, mf->version,
                      (unsigned long)stack, psram_stack ? "PSRAM" : "internal");
 
@@ -664,7 +673,10 @@ static void teardown(int code, bool forced)
     taskENTER_CRITICAL(&s_handoff_mux);
     __atomic_store_n(&s_handoff_pending, false, __ATOMIC_RELEASE);
     s_handoff_path[0] = s_handoff_arg[0] = 0;
-    if (forced || code != 0) s_store_request_id[0] = 0;
+    if (forced || code != 0) {
+        s_store_request_id[0] = 0;
+        s_return_path[0] = s_return_arg[0] = 0;
+    }
     taskEXIT_CRITICAL(&s_handoff_mux);
     int threads = 0;
     lx_svc_request_exit();          /* blocking service calls (audio write) give up */
@@ -713,6 +725,35 @@ static void relaunch(const char *path)
         ESP_LOGE(TAG, "relaunch failed: %s", err);
 }
 
+static void clear_return(void)
+{
+    taskENTER_CRITICAL(&s_handoff_mux);
+    s_return_path[0] = s_return_arg[0] = 0;
+    taskEXIT_CRITICAL(&s_handoff_mux);
+}
+
+/* After teardown: start the app a UI v6 hand-off returns to, if one is queued. Clears it.
+ * true if it runs. Sets s_relaunching; the caller clears it after. */
+static bool return_to_caller(void)
+{
+    char path[sizeof(s_return_path)];
+    char arg[sizeof(s_return_arg)];
+    taskENTER_CRITICAL(&s_handoff_mux);
+    strlcpy(path, s_return_path, sizeof(path));
+    strlcpy(arg, s_return_arg, sizeof(arg));
+    s_return_path[0] = s_return_arg[0] = 0;
+    taskEXIT_CRITICAL(&s_handoff_mux);
+    if (!path[0]) return false;
+    ESP_LOGI(TAG, "returning to %s", path);
+    s_relaunching = true;
+    const char *argv[] = { arg };
+    char err[128];
+    if (lx_app_launch(path, arg[0] ? 1 : 0, arg[0] ? argv : NULL, err, sizeof(err)) == ESP_OK)
+        return true;
+    ESP_LOGE(TAG, "return to %s failed: %s", path, err);
+    return false;
+}
+
 static void manager_task(void *arg)
 {
     msg_t m;
@@ -745,16 +786,28 @@ static void manager_task(void *arg)
                                                 err, sizeof(err));
                     if (e != ESP_OK) {
                         ESP_LOGE(TAG, "app hand-off to %s failed: %s", path, err);
-                        taskENTER_CRITICAL(&s_handoff_mux);
-                        strlcpy(s_handoff_error, err, sizeof(s_handoff_error));
-                        taskEXIT_CRITICAL(&s_handoff_mux);
+                        /* The caller comes back instead; home shows the error only without one. */
+                        if (!return_to_caller()) {
+                            taskENTER_CRITICAL(&s_handoff_mux);
+                            strlcpy(s_handoff_error, err, sizeof(s_handoff_error));
+                            taskEXIT_CRITICAL(&s_handoff_mux);
+                        }
                     }
                     s_relaunching = false;
                 } else {
+                    clear_return();                 /* the Store page (or home) comes next */
                     teardown(s_store_request_id[0] ? 0 : m.code, false);
                 }
             } else {
+                /* A clean exit of a hand-off target restarts its caller (UI v6); a crash or
+                 * an error code goes home (teardown drops the return). */
+                const bool back = m.code == 0 && s_return_path[0];
+                if (back) s_relaunching = true;     /* no home screen in between */
                 teardown(m.code, false);
+                if (back) {
+                    (void)return_to_caller();
+                    s_relaunching = false;
+                }
             }
         } else if (m.type == MSG_STOP) {
             s_state = LX_APP_STOPPING;
@@ -768,6 +821,8 @@ static void manager_task(void *arg)
                     xQueueReceive(s_queue, &r, until - now) != pdTRUE) break;
                 if (r.type == MSG_EXITED && r.run == s_run) { exited = true; break; }
             }
+            /* A stop (HOME quit, DevLink stop/run, shutdown) ends the chain: no return. */
+            clear_return();
             teardown(exited ? r.code : -1, !exited);
         }
     }
@@ -897,12 +952,14 @@ static bool valid_app_id(const char *id, size_t max)
     return true;
 }
 
-int lx_app_request_handoff(const char *target, const char *arg)
+static int request_handoff(const char *target, const char *arg, const char *return_arg)
 {
     if (s_state != LX_APP_RUNNING || !s_app) return PAPP_E_UNSUPPORTED;
     if (!target || !target[0]) return PAPP_E_ARG;
     const size_t arg_len = arg ? strnlen(arg, sizeof(s_handoff_arg)) : 0;
     if (arg_len >= sizeof(s_handoff_arg)) return PAPP_E_ARG;
+    const size_t return_len = return_arg ? strnlen(return_arg, sizeof(s_return_arg)) : 0;
+    if (return_len >= sizeof(s_return_arg)) return PAPP_E_ARG;
 
     char path[sizeof(s_handoff_path)];
     if (target[0] == '/') {                            /* a path: an app on the card or a USB drive */
@@ -925,10 +982,25 @@ int lx_app_request_handoff(const char *target, const char *arg)
     }
     strlcpy(s_handoff_path, path, sizeof(s_handoff_path));
     strlcpy(s_handoff_arg, arg ? arg : "", sizeof(s_handoff_arg));
+    /* Keep the outermost caller when an app chains a second hand-off. */
+    if (return_arg && !s_return_path[0]) {
+        strlcpy(s_return_path, s_app->path, sizeof(s_return_path));
+        strlcpy(s_return_arg, return_arg, sizeof(s_return_arg));
+    }
     __atomic_store_n(&s_handoff_pending, true, __ATOMIC_RELEASE);
     taskEXIT_CRITICAL(&s_handoff_mux);
     ESP_LOGI(TAG, "hand-off queued: %s%s%s", path, arg_len ? " " : "", arg_len ? arg : "");
     return PAPP_E_OK;
+}
+
+int lx_app_request_handoff(const char *target, const char *arg)
+{
+    return request_handoff(target, arg, NULL);
+}
+
+int lx_app_request_handoff_return(const char *target, const char *arg, const char *return_arg)
+{
+    return request_handoff(target, arg, return_arg ? return_arg : "");
 }
 
 int lx_app_request_store_open(const char *app_id)

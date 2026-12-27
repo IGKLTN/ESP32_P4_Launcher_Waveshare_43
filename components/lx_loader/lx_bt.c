@@ -17,8 +17,12 @@
 #include "esp_bt_device.h"
 #include "lx_net.h"
 #include "lx_c6.h"
+#include "lx_usbdisk.h"
 #include "bsp.h"
 #include "esp_log.h"
+#if LX_BT_NATIVE
+/* the chip's own controller, in the dongle's place (lx_bt_native.c): no C6 */
+#else
 #include "esp_hosted_misc.h"
 #if __has_include("eh_host_feat_bt_mcu.h")
 /* esp_hosted 3.x: Bluedroid's HCI driver below is ours, on 3.x's raw HCI pipe to the C6 */
@@ -27,6 +31,7 @@
 #else
 #include "esp_hosted_bluedroid.h"
 #define LX_EH3 0
+#endif
 #endif
 #include "esp_bt_main.h"
 #include "freertos/FreeRTOS.h"
@@ -140,6 +145,27 @@ void lx_bt_post(void (*fn)(void *), void *arg)
     if (s_jobq) xQueueSend(s_jobq, &j, pdMS_TO_TICKS(100));
 }
 
+/* ── Saved lists on a USB drive ────────────────────────────────────────── */
+
+static void look_job(void *a)
+{
+    (void)a;
+    lx_bt_speaker_look();
+    lx_bt_pads_look();
+}
+
+/* USB drives mount after start-up (or are plugged in later): look there once per mount */
+static void look_tick(TimerHandle_t t)
+{
+    (void)t;
+    static uint32_t seen;
+    uint32_t gen = lx_usbdisk_generation();
+    if (gen == seen) return;
+    seen = gen;
+    if (!bsp_sdcard_mounted()) lx_bt_post(look_job, NULL);
+}
+
+#if !LX_BT_NATIVE
 /* ── C6 controller ──────────────────────────────────────────────────────── */
 
 /* A C6 still on 1.x firmware (a Tab5 as it ships) starts its BLE controller at boot, keeps it on and
@@ -292,6 +318,12 @@ static void c6_down(void)
 #endif
     if (c6_switches_bt()) esp_hosted_bt_controller_disable();
 }
+#else
+static const esp_bluedroid_hci_driver_callbacks_t *s_host_cb;
+static const esp_bluedroid_hci_driver_operations_t k_c6_ops;
+static bool c6_up(volatile bool *abort) { (void)abort; s_c6_failed = true; return false; }
+static void c6_down(void) { }
+#endif
 
 /* ── Start / stop ───────────────────────────────────────────────────────── */
 
@@ -318,7 +350,8 @@ static int acquire_job(void *a)
         dongle = false;                 /* an unusable dongle: BLE runs on the C6 */
     }
     if (!dongle && !c6_up(q->abort)) return 0;
-    esp_err_t e = esp_bluedroid_attach_hci_driver(dongle ? lx_bt_usb_ops() : &k_c6_ops);
+    const esp_bluedroid_hci_driver_operations_t *ops = dongle ? lx_bt_usb_ops() : &k_c6_ops;
+    esp_err_t e = ops ? esp_bluedroid_attach_hci_driver(ops) : ESP_OK;   /* none: the chip's own controller */
     if (e == ESP_OK) e = esp_bluedroid_init();
     if (e == ESP_OK) {
         e = esp_bluedroid_enable();
@@ -395,7 +428,7 @@ static void lost_job(void *a)
 {
     (void)a;
     if (!s_running || !s_classic) return;
-    ESP_LOGW(TAG, "the Bluetooth dongle went away: stack stopped");
+    ESP_LOGW(TAG, "the Bluetooth controller went away: stack stopped");
     stop_stack();
 }
 
@@ -421,6 +454,12 @@ uint32_t lx_bt_generation(void)    { return s_gen; }
 bool     lx_bt_dongle_present(void) { return lx_bt_usb_present(); }
 const char *lx_bt_dongle_name(void) { return lx_bt_usb_present() ? lx_bt_usb_name() : ""; }
 
+#if !LX_BT_NATIVE
+bool lx_bt_can_switch(void) { return false; }
+bool lx_bt_enabled(void)    { return true; }
+void lx_bt_enable(bool on)  { (void)on; }
+#endif
+
 void lx_bt_init(void)
 {
     if (s_jobq) return;
@@ -429,10 +468,15 @@ void lx_bt_init(void)
         ESP_LOGE(TAG, "no lx_bt task");
         return;
     }
+#if LX_BT_NATIVE
+    lx_bt_native_init();
+#endif
     lx_bt_speaker_init();
     lx_bt_pads_init();
     lx_bt_usb_init();
     TimerHandle_t t = xTimerCreate("bt_afh", pdMS_TO_TICKS(10000), pdTRUE, NULL, afh_tick);
+    if (t) xTimerStart(t, 0);
+    t = xTimerCreate("bt_look", pdMS_TO_TICKS(2000), pdTRUE, NULL, look_tick);
     if (t) xTimerStart(t, 0);
     lx_bt_testpad_init();
 }
@@ -471,6 +515,7 @@ static const char *dl_status(void)
     const uint8_t *ba = s_running ? esp_bt_dev_get_address() : NULL;
     OUT("{\"dongle\": ");
     json_str(&o, end, lx_bt_dongle_name());
+    if (lx_bt_can_switch()) OUT(", \"enabled\": %d", lx_bt_enabled());
     OUT(", \"running\": %d, \"classic\": %d, \"users\": %d, \"addr\": \"", s_running, s_classic, s_users);
     if (ba) OUT("%02X:%02X:%02X:%02X:%02X:%02X", ba[0], ba[1], ba[2], ba[3], ba[4], ba[5]);
     char un[96];
@@ -530,6 +575,11 @@ const char *lx_bt_devlink(const char *cmd)
 {
     uint8_t a[6];
     if (!cmd || !cmd[0] || !strcmp(cmd, "status")) return dl_status();
+    if (!strcmp(cmd, "on") || !strcmp(cmd, "off")) {
+        if (!lx_bt_can_switch()) return "this board has no Bluetooth switch";
+        lx_bt_enable(cmd[1] == 'n');
+        return "ok";
+    }
     if (!strcmp(cmd, "scan")) return lx_bt_speaker_scan() ? "scanning" : "no dongle";
     if (!strcmp(cmd, "results")) return dl_results();
     if (!strncmp(cmd, "pair ", 5) && parse_addr(cmd + 5, a)) {
@@ -552,7 +602,7 @@ const char *lx_bt_devlink(const char *cmd)
     }
     if (!strcmp(cmd, "forget-speaker")) { lx_bt_speaker_forget(); return "ok"; }
     if (!strcmp(cmd, "forget-pads")) { lx_bt_pads_forget_all(); return "ok"; }
-    return "commands: status | scan | results | pair <addr> | speaker <addr> [name] | speaker on|off | "
+    return "commands: status | on | off | scan | results | pair <addr> | speaker <addr> [name] | speaker on|off | "
            "forget-speaker | forget-pads";
 }
 
@@ -560,6 +610,9 @@ const char *lx_bt_devlink(const char *cmd)
 
 void        lx_bt_init(void) {}
 bool        lx_bt_supported(void) { return false; }
+bool        lx_bt_can_switch(void) { return false; }
+bool        lx_bt_enabled(void) { return true; }
+void        lx_bt_enable(bool on) { (void)on; }
 bool        lx_bt_acquire(int user, bool need_classic, volatile bool *abort) { (void)user; (void)need_classic; (void)abort; return false; }
 void        lx_bt_release(int user) { (void)user; }
 bool        lx_bt_running(void) { return false; }

@@ -38,6 +38,13 @@ lx_net_state_t lx_net_state(void);
 const char *lx_net_ssid(void);              /* connected or saved network, "" if none */
 const char *lx_net_ip(void);
 
+/* Effective scan-free policy. Only Settings persists it in NVS. A PAPP override ends at teardown. */
+bool lx_net_espnow_only(void);
+bool lx_net_mode_pending(void);
+esp_err_t lx_net_mode_error(void);
+esp_err_t lx_net_set_espnow_only(bool enabled); /* enqueue; poll pending and error */
+esp_err_t lx_net_app_set_espnow_only(bool enabled); /* temporary for this run; caller stopped ESPN */
+
 void lx_net_scan(void);                     /* result: lx_net_scan_results */
 int  lx_net_scan_results(lx_net_ap_t *out, int max);    /* -1 while scanning */
 void lx_net_connect(const char *ssid, const char *password);    /* saved once connected */
@@ -75,6 +82,9 @@ typedef struct {
 
 esp_err_t lx_net_app_hold(volatile bool *abort);
 void      lx_net_app_release(void);
+/* Chips with Wi-Fi and Bluetooth on one radio (ESP32-S31): call with true before the Bluetooth controller starts and
+ * with false after it stopped; Wi-Fi is in modem sleep in between (it has to be) and out of it otherwise */
+void      lx_net_bt_on(bool on);
 esp_err_t lx_net_radio_up(volatile bool *abort);   /* the C6 link up (BLE), Wi-Fi not held */
 bool      lx_net_joining(void);           /* a network is wanted (saved or joined) */
 esp_err_t lx_net_app_join(const char *ssid, const char *password, volatile bool *abort);
@@ -95,3 +105,4 @@ const char *lx_net_tz_name(int index);
 int         lx_net_tz_get(void);            /* 0 = not set: clock shown as DevLink set it */
 void        lx_net_tz_set(int index);
 void        lx_net_time_sync(void);   /* NTP now (once connected); the result also goes to the RTC */
+uint32_t    lx_net_time_syncs(void);  /* times NTP has set the clock since boot */

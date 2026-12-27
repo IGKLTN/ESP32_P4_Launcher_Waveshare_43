@@ -16,6 +16,7 @@
 #include "lx_input.h"
 #include "lx_net.h"
 #include "lx_usbdisk.h"
+#include "lx_cfg.h"
 #include "lx_bt.h"
 #include "lx_c6.h"
 
@@ -30,6 +31,7 @@
 
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_rom_sys.h"
 #include "esp_system.h"
 #include "esp_heap_caps.h"
 #include "esp_app_desc.h"
@@ -82,8 +84,9 @@ static unsigned s_tcp_lockouts;                            /* in a row, since th
 static int64_t s_tcp_auth_block_until;
 static int64_t s_tcp_connected_us;
 /* Settings -> Wi-Fi -> DevLink: the listener runs only while this is on (off by default), kept in
- * /sd/config/devlink.txt ("network=on") */
-#define TCP_CONFIG "/sd/config/devlink.txt"
+ * devlink.txt ("network=on") in /sd/config, or on a USB drive: lx_cfg_path */
+#define TCP_CONFIG "devlink.txt"
+static bool s_tcp_set;                                     /* switched by hand since the start */
 static volatile bool s_tcp_on;
 #endif
 
@@ -191,6 +194,9 @@ static void dl_send_async(uint8_t type, uint8_t flags, uint16_t seq,
     if (serial_host_alive()) dl_send_on(DL_TRANSPORT_SERIAL, type, flags, seq, payload, len, lock_to);
     if (tcp_host_alive()) dl_send_on(DL_TRANSPORT_TCP, type, flags, seq, payload, len, lock_to);
 }
+
+static void (*s_setup_hook)(const char *cmd, char *out, size_t cap);
+void lx_devlink_set_setup_hook(void (*hook)(const char *cmd, char *out, size_t cap)) { s_setup_hook = hook; }
 
 static void reply(uint8_t req, uint16_t seq, const void *p, uint32_t len)
 {
@@ -350,6 +356,8 @@ static void h_info(uint16_t seq)
         jcat(&j, ",\"touch\":");
         jstr(&j, touch);
     }
+    jcat(&j, ",\"cpu_mhz\":%d", (int)esp_rom_get_cpu_ticks_per_us());
+    if (bsp_display_underruns() >= 0) jcat(&j, ",\"lcd_underruns\":%d", bsp_display_underruns());
     jcat(&j, ",\"caps\":%lu,\"display\":[%u,%u],\"sd\":%s,\"sd_bits\":%d,\"sd_1bit\":%s,\"uptime_ms\":%lld,"
              "\"free_internal\":%u,\"total_internal\":%u,\"min_internal\":%u,\"largest_fast\":%u,\"free_psram\":%u,\"largest_psram\":%u,\"app_state\":\"%s\",\"app\":",
          (unsigned long)b->caps, b->display_w, b->display_h, bsp_sdcard_mounted() ? "true" : "false",
@@ -474,12 +482,15 @@ static void put_abort(void)
     s_put_transport = DL_TRANSPORT_SERIAL;
 }
 
-/* Changes to /sd/apps made over DevLink: the home screen rescans when this moves */
+/* Changes to an apps folder (SD card or USB drive) made over DevLink: the home screen rescans when this moves */
 static volatile uint32_t s_app_changes;
 
 static void note_change(const char *path)
 {
-    if (path && strncmp(path, "/sd/apps", 8) == 0) s_app_changes++;
+    if (!path) return;
+    if (strncmp(path, "/usb", 4) == 0) path += path[4] >= '0' && path[4] <= '3' ? 5 : 4;
+    else if (strncmp(path, "/sd", 3) == 0) path += 3;
+    if (strncmp(path, "/apps", 5) == 0) s_app_changes++;
 }
 
 uint32_t lx_devlink_app_changes(void)
@@ -869,6 +880,15 @@ static void dispatch(uint8_t type, uint16_t seq, uint8_t *p, uint32_t len)
         reply_str(type, seq, lx_bt_devlink(cmd));
         break;
     }
+    case DL_SETUP: {
+        char cmd[64], out[256] = "setup: not in this launcher";
+        size_t n = len < sizeof(cmd) - 1 ? len : sizeof(cmd) - 1;
+        memcpy(cmd, p, n);
+        cmd[n] = 0;
+        if (s_setup_hook) s_setup_hook(cmd, out, sizeof(out));
+        reply_str(type, seq, out);
+        break;
+    }
     case DL_C6: {                       /* the Wi-Fi chip's firmware: version, or install (board restarts) */
         char cmd[96];
         size_t n = len < sizeof(cmd) - 1 ? len : sizeof(cmd) - 1;
@@ -912,12 +932,26 @@ static bool tcp_authenticated(void)
 #endif
 }
 
+/* Freeze BOTH command transports before the dedicated SD mode reboots.
+ * Refuse if a multipart PUT is still open; don't interrupt a transfer. */
+static bool s_storage_restart;
+bool lx_devlink_prepare_storage_restart(void)
+{
+    if (!s_dispatch_lock || xSemaphoreTake(s_dispatch_lock, 0) != pdTRUE) return false;
+    bool ok = !s_put_f && lx_app_state() == LX_APP_IDLE;
+    if (ok) s_storage_restart = true;
+    xSemaphoreGive(s_dispatch_lock);
+    return ok;
+}
+
 static void handle_frame(dl_transport_t transport, uint8_t type, uint16_t seq,
                          uint8_t *payload, uint32_t len, bool crc_ok)
 {
     xSemaphoreTake(s_dispatch_lock, portMAX_DELAY);
     s_reply_transport = transport;
-    if (!crc_ok && !(transport == DL_TRANSPORT_TCP && !tcp_authenticated())) {
+    if (s_storage_restart) {
+        reply_err(type, seq, "restarting for USB storage");
+    } else if (!crc_ok && !(transport == DL_TRANSPORT_TCP && !tcp_authenticated())) {
         reply_err(type, seq, "frame CRC mismatch");
     } else if (transport == DL_TRANSPORT_TCP) {
 #if CONFIG_LX_DEVLINK_TCP
@@ -1233,6 +1267,7 @@ void lx_devlink_network_set(bool on)
 {
 #if CONFIG_LX_DEVLINK_TCP
     if (!s_tcp_ready || on == s_tcp_on) return;
+    s_tcp_set = true;
     if (on && !tcp_task_start()) return;
     s_tcp_on = on;
     if (!on) {                       /* a connected host goes too */
@@ -1241,7 +1276,8 @@ void lx_devlink_network_set(bool on)
         xSemaphoreGive(s_tcp_tx_lock);
     }
     if (s_tcp_task) xTaskNotifyGive(s_tcp_task);
-    FILE *f = fopen(TCP_CONFIG, "w");
+    char path[LX_CFG_PATH];
+    FILE *f = lx_cfg_path(TCP_CONFIG, true, path, sizeof(path)) ? fopen(path, "w") : NULL;
     if (f) {
         fprintf(f, "# DevLink over the network (Settings -> Wi-Fi -> DevLink): papp_dev.py --host <ip>\n"
                    "network=%s\n", on ? "on" : "off");
@@ -1249,6 +1285,23 @@ void lx_devlink_network_set(bool on)
     }
 #else
     (void)on;
+#endif
+}
+
+void lx_devlink_network_look(void)
+{
+#if CONFIG_LX_DEVLINK_TCP
+    if (!s_tcp_ready || s_tcp_on || s_tcp_set) return;
+    char path[LX_CFG_PATH], line[64];
+    FILE *f = lx_cfg_path(TCP_CONFIG, false, path, sizeof(path)) ? fopen(path, "r") : NULL;
+    bool on = false;
+    while (f && fgets(line, sizeof(line), f))
+        if (!strncmp(line, "network=on", 10)) on = true;
+    if (f) fclose(f);
+    if (!on || !tcp_task_start()) return;
+    s_tcp_on = true;
+    xTaskNotifyGive(s_tcp_task);
+    ESP_LOGI(TAG, "DevLink over the network is on (%s)", path);
 #endif
 }
 
@@ -1332,16 +1385,8 @@ esp_err_t lx_devlink_start(void)
                  esp_err_to_name(pin_err));
     } else {
         s_tcp_ready = true;
-        FILE *f = fopen(TCP_CONFIG, "r");
-        char line[64];
-        bool on = false;
-        while (f && fgets(line, sizeof(line), f))
-            if (!strncmp(line, "network=on", 10)) on = true;
-        if (f) fclose(f);
-        if (on && tcp_task_start()) {
-            s_tcp_on = true;
-            xTaskNotifyGive(s_tcp_task);
-        } else if (!on) ESP_LOGI(TAG, "DevLink over the network is off (Settings -> Wi-Fi -> DevLink)");
+        lx_devlink_network_look();
+        if (!s_tcp_on) ESP_LOGI(TAG, "DevLink over the network is off (Settings -> Wi-Fi -> DevLink)");
     }
 #endif
 #if CONFIG_LX_DEVLINK_UART

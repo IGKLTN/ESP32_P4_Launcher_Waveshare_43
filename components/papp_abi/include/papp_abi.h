@@ -181,7 +181,8 @@ typedef struct {
 /* ── MEM interface ──────────────────────────────────────────────────────── */
 
 #define PAPP_IF_MEM       PAPP_FOURCC('M', 'E', 'M', ' ')
-#define PAPP_IF_MEM_VER   3           /* v2: code_alloc / code_free / code_sync; v3: PAPP_MEM_LPRAM */
+#define PAPP_IF_MEM_VER   4           /* v2: code_alloc / code_free / code_sync; v3: PAPP_MEM_LPRAM;
+                                       * v4: cache_autoload */
 
 /* Abstract capabilities — mapped by the launcher, never ESP-IDF values. */
 #define PAPP_MEM_ANY      0u
@@ -207,7 +208,16 @@ typedef struct {
     void *(*code_alloc)(size_t size);
     void  (*code_free)(void *code);
     int   (*code_sync)(void *code, size_t size);     /* PAPP_E_OK, PAPP_E_ARG */
+    /* v4: the L2 cache's autoload over a PSRAM range: on a miss there the L2 also fetches the
+     * following lines. Faster for data read in order (textures, frame buffers, streamed tables),
+     * slower for scattered reads (a miss takes ~50% longer), so measure before keeping it.
+     * slot 0..PAPP_MEM_AUTOLOAD_SLOTS-1, one range each; size 0 = that slot off; addr NULL with
+     * size != 0 = all of the PSRAM. Turned off when the app ends. While any slot is on, the L2's
+     * manual preload doesn't finish (nothing in the SDK uses it). */
+    int   (*cache_autoload)(int slot, const void *addr, size_t size);  /* PAPP_E_OK, PAPP_E_ARG */
 } papp_if_mem_t;
+
+#define PAPP_MEM_AUTOLOAD_SLOTS 3
 
 /* ── FS interface ───────────────────────────────────────────────────────── */
 
@@ -675,7 +685,7 @@ typedef struct {
  * next present. They return early (CANCEL) when the app is asked to exit. */
 
 #define PAPP_IF_UI        PAPP_FOURCC('U', 'I', ' ', ' ')
-#define PAPP_IF_UI_VER    5      /* v2: menu, v3: volume, v4: wifi, v5: open_app / open_store (hand-offs) */
+#define PAPP_IF_UI_VER    6      /* v2: menu, v3: volume, v4: wifi, v5: app/store hand-off, v6: return-to-caller hand-off */
 
 typedef struct {
     const char *title;           /* header, e.g. "NES"                               */
@@ -741,6 +751,11 @@ typedef struct {
      * PAPP_EXIT_OPEN_APP: the launcher's home screen opens the Store on that page.
      * PAPP_E_ARG (bad id), PAPP_E_LIMIT (something already queued). */
     int  (*open_store)(const char *app_id);
+    /* v6: open_app, then start this app again with return_arg as argv[1] when the other
+     * app exits by itself with code 0 (also when it fails to start). A crash, an error
+     * code, HOME -> Quit or a DevLink stop go home instead. Only the first caller of a
+     * chain is kept. The app saves any state it wants back before calling this. */
+    int  (*open_app_return)(const char *target, const char *arg, const char *return_arg);
 } papp_if_ui_t;
 
 #define PAPP_EXIT_OPEN_APP 0x4F50454E   /* 'OPEN': exit, then run what UI v5 open_app / open_store queued */
@@ -1643,7 +1658,7 @@ typedef struct {
  * for the run, like NET; teardown stops ESP-NOW and forgets the peers. */
 
 #define PAPP_IF_ESPN      PAPP_FOURCC('E', 'S', 'P', 'N')
-#define PAPP_IF_ESPN_VER  1
+#define PAPP_IF_ESPN_VER  2     /* v2: persistent scan-free mode control */
 
 #define PAPP_ESPN_MAX_LEN     1470       /* a packet's data, at most (ESP-NOW v2)                        */
 #define PAPP_ESPN_V1_LEN      250        /* what every ESP-NOW peer takes                                */
@@ -1738,6 +1753,12 @@ typedef struct {
      * (start() sets 24 Mbps; PAPP_ESPN_RATE_1M = ESP-NOW's own, for the longest range).
      * PAPP_E_OK, PAPP_E_ARG, PAPP_E_UNSUPPORTED (not started). The receiver needs no setting. */
     int  (*set_rate)(const uint8_t mac[6], uint8_t rate);
+    /* v2, optional: effective policy, 0 normal or 1 only. Negative PAPP_E_* on error.
+     * set_only overrides it for this run only. Call before start() or after stop().
+     * Explicit user choice in the app is recommended: this disconnects normal Wi-Fi.
+     * On success the radio is ready for a new start(channel). */
+    int  (*get_only)(void);
+    int  (*set_only)(bool enabled);
 } papp_if_espn_t;
 
 /* A codec module (/sd/launcher/codecs/<codec>.papp, built with papp_build --module): a PAPP image whose entry

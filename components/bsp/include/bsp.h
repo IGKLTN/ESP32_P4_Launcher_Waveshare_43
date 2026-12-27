@@ -54,6 +54,11 @@ esp_err_t bsp_init(void);
 
 const bsp_info_t *bsp_info(void);
 
+/* A CPU speed above the chip's official one (Settings switch, off by default), switched while running: its MHz,
+ * 0 = this board has none. bsp_cpu_boost(false) is the normal speed again; a restart always begins there. */
+int       bsp_cpu_boost_mhz(void);
+esp_err_t bsp_cpu_boost(bool on);
+
 /* Mount the SD card FAT filesystem at mount_point (e.g. "/sd"). */
 esp_err_t bsp_sdcard_mount(const char *mount_point);
 bool      bsp_sdcard_mounted(void);
@@ -82,6 +87,8 @@ void      bsp_display_backlight(int percent);   /* 0 = off                    */
  * off, wait_flip / wait_vsync return at once / after a frame time. Optional: ESP_ERR_NOT_SUPPORTED
  * on boards that don't have it. */
 esp_err_t bsp_display_scanout(bool on);
+int       bsp_display_underruns(void);         /* times the scan-out ran out of pixels since the start (the picture jumps);
+                                                * -1: this board does not count them */
 
 /* ── Touch ─────────────────────────────────────────────────────────────────
  * Points are reported in landscape coordinates (the same frame lx_canvas and

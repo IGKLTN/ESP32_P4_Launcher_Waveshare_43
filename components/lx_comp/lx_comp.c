@@ -6,6 +6,7 @@
  * rotation angle), so a landscape rect is mapped to its panel rect here and the
  * PPA rotates the pixels on the way.
  */
+#include "lx_cfg.h"
 #include "lx_comp.h"
 #include "lx_common.h"
 
@@ -24,6 +25,14 @@
 #include "freertos/semphr.h"
 
 static const char *TAG = "lx_comp";
+
+/* The S31 scans its RGB panel out of the PSRAM the PPA works in: with the default 128-byte bursts the scan-out ran dry
+ * about 200 times a second while an app drew, with 32 hardly ever, for ~20 % longer scaling */
+#if CONFIG_IDF_TARGET_ESP32S31
+#define LX_PPA_BURST  .data_burst_length = PPA_DATA_BURST_LENGTH_32
+#else
+#define LX_PPA_BURST  .data_burst_length = PPA_DATA_BURST_LENGTH_128     /* the driver's default */
+#endif
 
 
 #define MAX_BUFFERS   2
@@ -68,7 +77,7 @@ static bool strip_init(void)
     if (!s_strip_done) s_strip_done = xSemaphoreCreateBinary();
     if (!s_strip_done) return false;
     if (!s_srm_strip) {
-        ppa_client_config_t cfg = { .oper_type = PPA_OPERATION_SRM, .max_pending_trans_num = 1 };
+        ppa_client_config_t cfg = { .oper_type = PPA_OPERATION_SRM, .max_pending_trans_num = 1, LX_PPA_BURST };
         if (ppa_register_client(&cfg, &s_srm_strip) != ESP_OK) return false;
         ppa_event_callbacks_t cbs = { .on_trans_done = strip_done_cb };
         if (ppa_client_register_event_callbacks(s_srm_strip, &cbs) != ESP_OK) {
@@ -126,7 +135,7 @@ esp_err_t lx_comp_init(void)
     s_dw = portrait ? b->display_h : b->display_w;
     s_dh = portrait ? b->display_w : b->display_h;
 
-    ppa_client_config_t cfg = { .oper_type = PPA_OPERATION_SRM, .max_pending_trans_num = 1 };
+    ppa_client_config_t cfg = { .oper_type = PPA_OPERATION_SRM, .max_pending_trans_num = 1, LX_PPA_BURST };
     esp_err_t err = ppa_register_client(&cfg, &s_srm);
     if (err != ESP_OK) return err;
     s_lock = xSemaphoreCreateMutex();
@@ -135,8 +144,10 @@ esp_err_t lx_comp_init(void)
     SemaphoreHandle_t idle = xSemaphoreCreateBinary();
     if (s_go && idle) {
         xSemaphoreGive(idle);
-        /* internal stack: the PPA driver and the flip may touch flash-cache-sensitive code */
-        if (xTaskCreatePinnedToCore(present_worker, "lx_present", 4096, NULL, 15, NULL, tskNO_AFFINITY) == pdPASS)
+        /* internal stack: the PPA driver and the flip may touch flash-cache-sensitive code. Core 1: apps run
+         * their main loop on core 0, and the worker's cache syncs hold interrupts off there (v1.x 7": 11 % of
+         * core 0 in an emulator movie) */
+        if (xTaskCreatePinnedToCore(present_worker, "lx_present", 4096, NULL, 15, NULL, 1) == pdPASS)
             s_idle = idle;
     }
     if (!s_idle) ESP_LOGW(TAG, "no present worker: presents are synchronous");
@@ -385,7 +396,7 @@ esp_err_t lx_comp_blit(lx_surface_t *s, const lx_blit_t *b)
     esp_err_t err = ESP_ERR_INVALID_ARG;
     if (s != s_surface) goto out;
     if (!s_blend) {
-        ppa_client_config_t cfg = { .oper_type = PPA_OPERATION_BLEND, .max_pending_trans_num = 1 };
+        ppa_client_config_t cfg = { .oper_type = PPA_OPERATION_BLEND, .max_pending_trans_num = 1, LX_PPA_BURST };
         err = ppa_register_client(&cfg, &s_blend);
         if (err != ESP_OK) goto out;
     }
@@ -703,7 +714,7 @@ esp_err_t lx_comp_fill(lx_surface_t *s, int x, int y, int w, int h, uint16_t col
     err = ESP_OK;
     if (w <= 0 || h <= 0) goto out;
     if (!s_fill) {
-        ppa_client_config_t cfg = { .oper_type = PPA_OPERATION_FILL, .max_pending_trans_num = 1 };
+        ppa_client_config_t cfg = { .oper_type = PPA_OPERATION_FILL, .max_pending_trans_num = 1, LX_PPA_BURST };
         err = ppa_register_client(&cfg, &s_fill);
         if (err != ESP_OK) goto out;
     }
@@ -982,9 +993,12 @@ esp_err_t lx_comp_screenshot(char *path, size_t len)
     int stride = (w * 2 + 3) & ~3;
     char name[48];
     struct stat st;
-    mkdir("/sd/screenshots", 0775);
+    char vol[8];
+    if (!lx_volume(vol, sizeof(vol))) return ESP_ERR_NOT_FOUND;
+    snprintf(name, sizeof(name), "%s/screenshots", vol);
+    mkdir(name, 0775);
     for (int i = 1; i < 1000; i++) {
-        snprintf(name, sizeof(name), "/sd/screenshots/shot_%03d.bmp", i);
+        snprintf(name, sizeof(name), "%s/screenshots/shot_%03d.bmp", vol, i);
         if (stat(name, &st) != 0) break;
     }
     uint16_t *row = heap_caps_calloc(1, stride, MALLOC_CAP_SPIRAM);

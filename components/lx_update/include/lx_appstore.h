@@ -33,6 +33,22 @@ typedef struct {
     char needs[32];             /* codec modules it uses, "h264,..." ("" = none): installed with it */
 } lx_appstore_app_t;
 
+/* Free game data (catalogue "data", launcher 0.50+): a zip unpacked into <volume>/<folder> */
+#define LX_APPSTORE_DATA_MAX 16
+typedef struct {
+    char id[32];                /* "data.doom1" */
+    char name[40];
+    char version[16];
+    char app[32];               /* the app it is for ("game.doom"), "" = none */
+    char folder[40];            /* on the volume, "roms/doom" */
+    char check[64];             /* a file in folder: there = installed */
+    char url[192];
+    char sha256[65];
+    char description[124];
+    long size;                  /* the zip */
+    long unpacked;              /* its files */
+} lx_appstore_data_t;
+
 typedef enum {
     LX_APPSTORE_IDLE,
     LX_APPSTORE_BUSY,
@@ -53,6 +69,16 @@ const lx_appstore_app_t *lx_appstore_app(int i);     /* changes while a fetch ru
  * volume's launcher/codecs directory when it has no copy or another one. */
 void lx_appstore_install(int i, const char *papp_path, const char *icon_path, const char *folder_icon_path);
 
+int lx_appstore_data_count(void);
+const lx_appstore_data_t *lx_appstore_data(int i);  /* like lx_appstore_app(): copy it when DONE */
+
+/* Downloads data pack i (to <root>/launcher/data/<id>.zip, SHA-256 checked) and unpacks it into
+ * <root>/<folder>; files already there are left as they are. root = "/sd", "/usb", "/usb1".. */
+void lx_appstore_install_data(int i, const char *root);
+
+/* Data pack d is on the volume root (its check file is there) */
+bool lx_appstore_data_installed(const lx_appstore_data_t *d, const char *root);
+
 /* Fetch catalogue app i into PSRAM, verifying its declared size and SHA-256.
  * It can then be taken with lx_appstore_take_stream() and launched without an
  * SD-card install. The normal install path remains available separately. */
@@ -62,6 +88,9 @@ bool lx_appstore_take_stream(void **image, size_t *image_len);
 lx_appstore_state_t lx_appstore_state(void);
 void lx_appstore_reset(void);           /* result read: back to IDLE */
 int lx_appstore_percent(void);
+/* While a fetch runs: the catalogue has been read (apps and data packs final; the
+ * data files and icons are still coming). Then lx_appstore_app() may be copied. */
+bool lx_appstore_listed(void);
 const char *lx_appstore_error(void);
 
 /* Bytes of the codec modules app a needs that the card doesn't have yet (by file size) */

@@ -299,7 +299,7 @@ function-pointer-table speed and no symbol strings on the device. `SYS.abi_versi
 | ID | Ver. | Interface | Key functions | Notes |
 |---|---|---|---|---|
 | `SYS ` | 5 | System | ABI version, log, `time_us`, `delay_ms`, `exit_requested`, `board_id`; v2 `local_time`, v3 `utc_time`, v4 `chip_rev`, v5 `random` (hardware RNG) | always present |
-| `MEM ` | 3 | Memory | `alloc(size, caps, align)`, `realloc`, `free`, `free_size(caps)` | caps are **abstract**: `FAST` (internal), `DMA`, `LARGE` (PSRAM); v2 (launcher 0.29.1) `code_alloc` / `code_free` / `code_sync`: executable PSRAM for JITs (64 KB-aligned block mapped a second time with EXEC; the app writes code through the data address and runs it at the returned one after `code_sync` = cache write-back + I-cache invalidate + `fence.i`); since 0.29.2 `code_sync` also takes executable internal SRAM (the app's FAST region, e.g. a JIT's hot code buffer; older launchers return `PAPP_E_ARG`); leftover blocks are freed at exit |
+| `MEM ` | 4 | Memory | `alloc(size, caps, align)`, `realloc`, `free`, `free_size(caps)` | caps are **abstract**: `FAST` (internal), `DMA`, `LARGE` (PSRAM); v2 (launcher 0.29.1) `code_alloc` / `code_free` / `code_sync`: executable PSRAM for JITs (64 KB-aligned block mapped a second time with EXEC; the app writes code through the data address and runs it at the returned one after `code_sync` = cache write-back + I-cache invalidate + `fence.i`); since 0.29.2 `code_sync` also takes executable internal SRAM (the app's FAST region, e.g. a JIT's hot code buffer; older launchers return `PAPP_E_ARG`); leftover blocks are freed at exit; v4 (0.50) `cache_autoload(slot, addr, size)`: the L2 cache's autoload over up to 3 PSRAM ranges (L2 sections 1..3; a miss there also fetches the next lines: faster reads in order, ~55% slower scattered misses in that range only), turned off at teardown; the launcher calls IDF's `s_cache_hal_init_ctx` after each change, else the next flash / MMU operation puts the old state back |
 | `THRD` | 1 | Threads & sync | thread create/join/exit/self (stack size + location, `PAPP_PRIO_LOW/NORMAL/HIGH`, core), yield, TLS slot, `app_exit`, mutex (recursive or not), semaphore, queue | all tracked; at most 16 threads besides main; no event flags or timers (IRQ has hardware timers) |
 | `FS  ` | 3 | Files | open/close/read/write/seek/tell/size/remove/mkdir; v2 `stat`, `rename`, `rmdir`, `opendir`/`readdir`/`closedir` (8 open); v3 `space` | plain mount paths (`/sd`, `/usb`; `/usb0` = `/usb`), not sandboxed (§7.6); a missing `X.nes` opens from `X.zip`; handles closed at teardown |
 | `DISP` | 5 | Display / compositor | `info()`, surface create/destroy (RGB565, scale mode, 1 or 2 buffers), `lock`, `present` (vsync), `touch_read`; v3 `present_ext` (app's own buffer; since launcher 0.29.1 copied into the surface's spare buffer); since 0.29.1 a present on a 2-buffer surface returns at once and a launcher task scales and flips while the app draws its next frame (1-buffer surfaces stay synchronous); v4 `blit` (PPA into the surface: RGB565 / ARGB8888 / A8 pictures, scaled in 1/16 steps, quarter turns, mirrors via an SRM pass into a launcher buffer, then blended with colour key and alpha) and `fill` (PPA fill); v5 (launcher 0.37) `blit_yuv` (planar YUV 4:2:0 video frame -> RGB565, scaled, by the PPA; §7.11) | §7.3 |
@@ -307,7 +307,7 @@ function-pointer-table speed and no symbol strings on the device. `SYS.abi_versi
 | `AUDI` | 1 | Audio | `output_rate`, stream `open` (rate, channels, format), `write` (blocks while the ring is full), `pause`, `set_gain`, `clear`, `stats` | push only; the launcher mixes + resamples (§7.4) |
 | `MICR` | 1 | Microphone capture | capability/rate hint, exclusive on-demand `open` (reports actual rate), mono S16 `read`, `close` | onboard PDM / codec mic or USB Audio Class 1; automatically closed at app exit; `docs/PAPP_MICROPHONE.md` |
 | `INPT` | 6 | Input | gamepad state (4 players, standard layout), key state + modifiers, event queue; v2 analog, v3 keyboard present, v4 joystick / motion / rumble, v5 wheel range + force feedback, v6 mouse | §7.5 |
-| `UI  ` | 5 | Launcher dialogs | **content browser** (`pick_file`: extensions, start dir, saves), message box; v2 menu; v3 volume; v4 **Wi-Fi picker** (the network chosen becomes the board's saved one; the app never sees the password); v5 `open_app` / `open_store` hand-off (§8.2) | drawn by the launcher (`lx_ui`) over the app |
+| `UI  ` | 6 | Launcher dialogs | **content browser** (`pick_file`: extensions, start dir, saves), message box; v2 menu; v3 volume; v4 **Wi-Fi picker** (the network chosen becomes the board's saved one; the app never sees the password); v5 `open_app` / `open_store` hand-off; v6 `open_app_return` (back to the caller, §8.2) | drawn by the launcher (`lx_ui`) over the app |
 | `PWR ` | 1 | Power | battery voltage, current, charge; pause charging (back on at teardown) | boards that measure it (Tab5) |
 | `NET ` | 1 | Network | Wi-Fi (up with the saved network, info, scan, join for the run, SoftAP, events), DNS, TCP/UDP sockets with poll, TLS client, HTTP/1.1 client | v1 (launcher 0.29); the first call keeps Wi-Fi on for the run; `docs/NET_BLE_PROPOSAL.md` |
 | `BLE ` | 2 | Bluetooth LE | scan, connect, GATT client (discover, read, write, subscribe), GATT server (one table, values kept by the launcher, notify/indicate), advertising, events | v1 (launcher 0.29), Guition boards and Tab5; the stack (Bluedroid since 0.35, NimBLE before) runs only while used; §7.10; `docs/NET_BLE_PROPOSAL.md` |
@@ -430,7 +430,8 @@ by `lx_ui` with the light `lx_gfx` renderer into the panel buffer, and the app's
 - **Gamepad**: standard layout (A/B/X/Y, L1/R1/L2/R2, L3/R3, Start/Select, D-pad, 2 sticks, analog
   triggers), up to 4 players. Sources: USB HID, XInput / GIP (Xbox) and Bluetooth pads, plus the board's
   buttons (merged into player 1). Mappings are text on the card: `/sd/config/gamepads_mine.txt` (made by
-  Settings → Map controller) wins over `/sd/config/gamepads.txt` (shared database, downloaded by the Store).
+  Settings → Map controller) wins over `/sd/config/gamepads.txt` (shared database, downloaded by the Store);
+  without an SD card both are in `/config` on a USB drive (`lx_cfg_path`), applied once it mounts.
 - **Keyboard**: HID usage codes + modifiers + translated text events (keymap selectable).
 - **Reserved system input**: HOME (or Select+Start held 1 s) always goes to the launcher. It asks for the
   overlay menu, which the app's next `present` opens ("Paused": Resume / Volume / Screenshot / Quit to home;
@@ -465,7 +466,9 @@ by `lx_ui` with the light `lx_gfx` renderer into the panel buffer, and the app's
 
 - **UI**: LVGL 9.2 home screen (`launcher/main/home.c`): app tiles and folders, search over all folders (a
   USB keyboard letter opens it), and Settings (Wi-Fi, Bluetooth speaker and pads, controller mapping,
-  update…). Each tile has a menu with the version, Move to folder and Delete. The **Store** (`store.c`,
+  update…). Each tile has a menu (long press, X / Y or Tab) with the version: an app's has Open in Store,
+  Move to folder and Remove (asked first; deletes its directory, store_remove_app), a folder's Rename and
+  Delete. The **Store** (`store.c`,
   catalogue in `components/lx_update/lx_appstore`) is the first tile.
 - **No index cache**: the home screen reads `/sd/apps` and each app's manifest when it starts.
 - **No file associations**: an app opens its content with the content browser (`UI.pick_file`); the
@@ -475,7 +478,7 @@ by `lx_ui` with the light `lx_gfx` renderer into the panel buffer, and the app's
   emulators have their own in-game menu (`odroid_menu.h`), drawn by the launcher like the HOME menu.
 - **Developer mode**: the DevLink service (§7.8).
 - **Start at boot**: Settings → "At boot" picks an app with the search screen ("None" turns it off);
-  the path is in `/sd/config/autostart.txt`. After boot a "Starting X" screen counts 2.5 s; a touch
+  the path is in `/sd/config/autostart.txt` (no SD card: on a USB drive, waited for up to 20 s after power-on). After boot a "Starting X" screen counts 2.5 s; a touch
   held 300 ms, a pad button or a key opens a box "Quit to launcher" / "Start X". Skipped after a crash
   notice or a panic/watchdog reset, so a crashing app can't lock the board in a loop; moving the app
   to another folder updates the file.
@@ -656,7 +659,7 @@ need other files, not included.
 
 **Speaker** (`lx_bt_speaker.c`, Settings → Speaker on the home screen). Scan (general inquiry, ~13 s; audio
 devices by class of device first), pick, pair (SSP "just works", legacy PIN 0000), A2DP source with
-Bluedroid's SBC encoder. The chosen speaker is kept in `/sd/config/bt_speaker.txt` (`addr=`, `name=`, `on=`);
+Bluedroid's SBC encoder. The chosen speaker is kept in `/sd/config/bt_speaker.txt` (`addr=`, `name=`, `on=`; without an SD card in `/config` on a USB drive, `lx_cfg_path`);
 while it is on and a dongle is present the launcher keeps the stack and calls it after 10, 20, 40, then every
 60 s. The board is connectable but not discoverable, so a speaker switched on later can reconnect by itself. The home
 status bar shows the Bluetooth symbol and the speaker's name while it is connected, and the "System ready"
@@ -673,7 +676,7 @@ Wireless, 8BitDo BLE mode) use a small HID-over-GATT client: encrypt, read the r
 references, subscribe; reports (prefixed with the report id when the map has ids) go to `lx_input_hidpad`,
 so a Bluetooth pad is a player like a USB one. Bluedroid has no background LE connections, so one low-duty
 direct connection request (scan window 12.5 %) stays pending, rotating over the saved BLE pads, ~30 s each.
-Saved in `/sd/config/bt_pads.txt` (`addr name`, BLE: `addr le<type> name`); bonds in Bluedroid's NVS store.
+Saved in `/sd/config/bt_pads.txt` (or on a USB drive, as the speaker; `addr name`, BLE: `addr le<type> name`); bonds in Bluedroid's NVS store.
 
 **Speaker and pads together.** Nothing is switched off while a device is connected. The one conflict: while
 the CSR8510 pages an absent speaker it carries no LE data at all, so every BLE pad's reports stop for the whole
@@ -856,6 +859,11 @@ ABI:
    is reported in a message box on the home screen. `papp_ui_open_store(id)` exits the same way and the
    home screen opens the Store on that app's page. Errors (`PAPP_E_ARG`, `PAPP_E_NOT_FOUND`,
    `PAPP_E_LIMIT`) come back before anything happens, so the app keeps running.
+   UI v6 (PR #168) `papp_ui_open_app_return(target, arg, return_arg)` does the same and keeps the caller:
+   when the target exits by itself with code 0, or fails to load, the caller starts again with
+   `return_arg` as argv[1] (Files saves its panes in `/sd/config/files-session.bin` and comes back to
+   them after "Open with"). A crash, an error code, HOME -> Quit or a DevLink stop go home; in a chain of
+   hand-offs only the first caller is kept. On a launcher before v6 Files falls back to `open_app`.
 
 ### 8.3 Crashes
 

@@ -150,7 +150,11 @@ static void IRAM_ATTR gpio_dispatch(void *arg)
 {
     int core = (int)(intptr_t)arg;
     uint32_t lo = core ? GPIO.intr_2.int_2 : GPIO.intr_1.int_1;
+#if CONFIG_IDF_TARGET_ESP32S31
+    uint32_t hi = core ? GPIO.intr_21.int_21 : GPIO.intr_11.int_11;
+#else
     uint32_t hi = core ? GPIO.intr1_2.int1_2 : GPIO.intr1_1.int1_1;
+#endif
     lo &= s_core_lo[core];
     hi &= s_core_hi[core];
     if (lo) gpio_ll_clear_intr_status(&GPIO, lo);
@@ -496,7 +500,10 @@ static int timer_start_locked(struct papp_irq *h, uint32_t us, bool periodic)
 {
     if (h->running) { gptimer_stop(h->timer); h->running = false; }
     gptimer_set_raw_count(h->timer, 0);
-    gptimer_alarm_config_t a = { .alarm_count = us, .reload_count = 0, .flags.auto_reload_on_alarm = periodic };
+    /* Static (s_lock held), not on the stack: with CONFIG_GPTIMER_CTRL_FUNC_IN_IRAM IDF refuses a config
+     * outside internal RAM (INVALID_ARG), and an app thread's stack is in PSRAM */
+    static gptimer_alarm_config_t a;
+    a = (gptimer_alarm_config_t){ .alarm_count = us, .reload_count = 0, .flags.auto_reload_on_alarm = periodic };
     if (gptimer_set_alarm_action(h->timer, &a) != ESP_OK) return PAPP_E_ARG;
     if (gptimer_start(h->timer) != ESP_OK) return PAPP_E_ARG;
     h->running = true;

@@ -6,14 +6,18 @@
 #include <stdlib.h>
 #include "sdkconfig.h"
 
-#define LX_LAUNCHER_VERSION  "0.49.0"
+#define LX_LAUNCHER_VERSION  "0.53.0"
 #define LX_ABI_STRING        "2.0-preview"
 
 /* The PSRAM (L2) cache line: 64 bytes, or 128 with CONFIG_CACHE_L2_CACHE_LINE_128B. esp_cache_msync()
  * refuses a range whose start or size is not a multiple of it (ESP_ERR_INVALID_ARG, nothing synced),
  * so every buffer the launcher syncs is aligned and sized with these. Internal SRAM's L1 line is 64,
  * which this always covers. */
+#ifdef CONFIG_CACHE_L2_CACHE_LINE_SIZE
 #define LX_CACHE_LINE        CONFIG_CACHE_L2_CACHE_LINE_SIZE
+#else                       /* ESP32-S31: no L2 cache, PSRAM is behind the L1 */
+#define LX_CACHE_LINE        CONFIG_CACHE_L1_DCACHE_LINE_SIZE
+#endif
 #define LX_CACHE_ROUND(n)    (((size_t)(n) + LX_CACHE_LINE - 1) & ~(size_t)(LX_CACHE_LINE - 1))
 
 #ifdef __cplusplus

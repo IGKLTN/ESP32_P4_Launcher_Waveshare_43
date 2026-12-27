@@ -109,6 +109,10 @@ int    papp_code_sync(void *code, size_t size)
 {
     return MEM->hdr.version >= 2 ? MEM->code_sync(code, size) : PAPP_E_UNSUPPORTED;
 }
+int    papp_mem_cache_autoload(int slot, const void *addr, size_t size)
+{
+    return MEM->hdr.version >= 4 ? MEM->cache_autoload(slot, addr, size) : PAPP_E_UNSUPPORTED;
+}
 
 const papp_if_disp_t *papp_if_disp(void) { return DISP; }
 
@@ -351,6 +355,14 @@ int papp_ui_open_app(const char *target, const char *arg)
     papp_exit(PAPP_EXIT_OPEN_APP);
 }
 
+int papp_ui_open_app_return(const char *target, const char *arg, const char *return_arg)
+{
+    if (!UI || UI->hdr.version < 6 || !UI->open_app_return) return PAPP_E_UNSUPPORTED;
+    int e = UI->open_app_return(target, arg ? arg : "", return_arg ? return_arg : "");
+    if (e != PAPP_E_OK) return e;
+    papp_exit(PAPP_EXIT_OPEN_APP);
+}
+
 int papp_ui_open_store(const char *app_id)
 {
     if (!UI || UI->hdr.version < 5 || !UI->open_store) return PAPP_E_UNSUPPORTED;
@@ -381,6 +393,30 @@ const papp_if_irq_t  *papp_irq(void)  { return IRQ; }
 const papp_if_codc_t *papp_codc(void) { return CODC; }
 const papp_if_cam_t  *papp_cam(void)  { return CAM; }
 const papp_if_espn_t *papp_espn(void) { return ESPN; }
+int papp_espn_get_only(void)
+{
+    if (!ESPN || ESPN->hdr.version < 2 ||
+        ESPN->hdr.size < offsetof(papp_if_espn_t, get_only) + sizeof(ESPN->get_only) || !ESPN->get_only)
+        return PAPP_E_UNSUPPORTED;
+    return ESPN->get_only();
+}
+int papp_espn_set_only(bool enabled)
+{
+    if (!ESPN || ESPN->hdr.version < 2 ||
+        ESPN->hdr.size < offsetof(papp_if_espn_t, set_only) + sizeof(ESPN->set_only) || !ESPN->set_only)
+        return PAPP_E_UNSUPPORTED;
+    return ESPN->set_only(enabled);
+}
+
+int papp_wifi_is_enabled(void)
+{
+    int only = papp_espn_get_only();
+    return only < 0 ? only : (only == 0);
+}
+int papp_wifi_set_enabled(bool enabled)
+{
+    return papp_espn_set_only(!enabled);
+}
 
 /* papp_irq_thread: a thread on the interrupt's core that calls fn per event until h is detached or the
  * app is asked to exit */
