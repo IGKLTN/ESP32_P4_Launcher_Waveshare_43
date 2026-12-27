@@ -1228,10 +1228,18 @@ typedef struct {
  * drive at the end of the app's run however it ends, before the app's memory is reclaimed. While the
  * host has the volume mounted its filesystem is the host's: read the buffer back only after an eject
  * (PAPP_MSCD_EJECTED) or stop(), unless a torn snapshot is acceptable. Full-speed USB, about 1 MB/s.
- * One drive at a time, and never together with HIDD: the port is one or the other. */
+ * One drive at a time, and never together with HIDD: the port is one or the other.
+ *
+ * Eject semantics: PAPP_MSCD_EJECTED means the host told the drive to stop presenting the
+ * medium -- a SCSI START STOP UNIT with start=0, with or without the load/eject bit (hosts
+ * differ: some send the bit, some only stop the unit). It stays ejected until stop()+start().
+ * A host that merely dismounts the volume, allows medium removal, synchronises its cache or
+ * vanishes (cable pulled, port reset) has NOT ejected: the medium stays ready, EJECTED stays
+ * clear, and the app can tell the cases apart from the event log (v2, events() below).
+ * Presenting again is stop() then start() on the same buffer; nothing needs the app to end. */
 
 #define PAPP_IF_MSCD      PAPP_FOURCC('M', 'S', 'C', 'D')
-#define PAPP_IF_MSCD_VER  1
+#define PAPP_IF_MSCD_VER  2      /* v2: events(), the host event log */
 
 typedef struct {
     const char *manufacturer;            /* NULL: "P4 Launcher"                            */
@@ -1246,11 +1254,27 @@ enum {                                   /* state()                             
     PAPP_MSCD_RUNNING = 1,               /* the port is the app's drive                    */
     PAPP_MSCD_MOUNTED = 2,               /* a host has set it up                           */
     PAPP_MSCD_SUSPENDED = 4,             /* the host sleeps (or the cable has no data)     */
-    PAPP_MSCD_EJECTED = 8,               /* the host ejected it; it stays ejected          */
+    PAPP_MSCD_EJECTED = 8,               /* host stopped the unit; stays until stop+start  */
     PAPP_MSCD_DIRTY = 16,                /* the host wrote since clear_dirty() / start()   */
     PAPP_MSCD_WRITING = 32,              /* a WRITE10 command is in flight right now       */
     PAPP_MSCD_FAILED = 64,               /* a block transfer failed; stop() and start anew */
 };
+
+enum {                                   /* papp_mscd_event_t.kind                         */
+    PAPP_MSCD_EV_MOUNT = 1,              /* host set the device up                         */
+    PAPP_MSCD_EV_SUSPEND = 2,            /* host suspended the port                        */
+    PAPP_MSCD_EV_RESUME = 3,
+    PAPP_MSCD_EV_GONE = 4,               /* host vanished/reset: NOT an eject              */
+    PAPP_MSCD_EV_START_STOP = 5,         /* a=power condition, b=start, c=load/eject bit   */
+    PAPP_MSCD_EV_PREVENT_ALLOW = 6,      /* a=prohibit removal (1) / allow it (0)          */
+    PAPP_MSCD_EV_SYNC_CACHE = 7,         /* host flushed its cache (a clean dismount sign) */
+};
+
+typedef struct {
+    uint32_t seq;                        /* 1-based, monotonic across stop/start           */
+    uint8_t  kind;                       /* PAPP_MSCD_EV_*                                 */
+    uint8_t  a, b, c;                    /* per kind, above                                */
+} papp_mscd_event_t;
 
 typedef struct {
     papp_iface_hdr_t hdr;
@@ -1261,6 +1285,11 @@ typedef struct {
      * polls it sees every write burst, even one it cleared the dirty bit during. */
     uint32_t (*generation)(void);
     void     (*clear_dirty)(void);                  /* acknowledge PAPP_MSCD_DIRTY          */
+    /* ── v2: check hdr.version >= 2 (and hdr.size) before calling ── */
+    /* The last host events, oldest first, up to max copied into out; returns how many events
+     * there have been in total (so a poller sees new ones by the count, and seq names each).
+     * The log survives stop()/start(): a mount/eject/remount bench reads the whole story. */
+    uint32_t (*events)(papp_mscd_event_t *out, uint32_t max);
 } papp_if_mscd_t;
 
 /* ── IRQ interface ──────────────────────────────────────────────────────── */

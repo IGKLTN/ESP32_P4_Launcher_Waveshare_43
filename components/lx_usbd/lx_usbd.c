@@ -370,6 +370,7 @@ const papp_if_mscd_t lx_if_mscd = {
     .state = mscd_state,
     .generation = lx_msc_generation,
     .clear_dirty = lx_msc_clear_dirty,
+    .events = lx_msc_events,
 };
 
 void lx_usbd_end_run(void)
@@ -444,8 +445,25 @@ void lx_usbd_msc_stop(void)
 
 /* ── TinyUSB's callbacks ── */
 
-/* Handle unmount even if another mount is processed in the same poll.
- * Never confuse a disconnect or reset with an explicit host eject. */
+/* The host lifecycle, for the MSCD event log: what the host did around the SCSI commands.
+ * Handle unmount even if another mount is processed in the same poll, and never confuse a
+ * disconnect or reset with an explicit host eject. */
+void tud_mount_cb(void)
+{
+    if (s_msc_running || s_mscd_running) lx_msc_host_event(PAPP_MSCD_EV_MOUNT);
+}
+
+void tud_suspend_cb(bool remote_wakeup_en)
+{
+    (void)remote_wakeup_en;
+    if (s_msc_running || s_mscd_running) lx_msc_host_event(PAPP_MSCD_EV_SUSPEND);
+}
+
+void tud_resume_cb(void)
+{
+    if (s_msc_running || s_mscd_running) lx_msc_host_event(PAPP_MSCD_EV_RESUME);
+}
+
 void tud_umount_cb(void)
 {
     if (s_msc_running || s_mscd_running) lx_msc_host_disconnected();

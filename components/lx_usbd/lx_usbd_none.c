@@ -22,6 +22,7 @@ static void mscd_stop(void) { }
 static int  mscd_state(void) { return 0; }
 static uint32_t mscd_generation(void) { return 0; }
 static void mscd_clear_dirty(void) { }
+static uint32_t mscd_events(papp_mscd_event_t *out, uint32_t max) { (void)out; (void)max; return 0; }
 
 const papp_if_mscd_t lx_if_mscd = {
     .hdr = { PAPP_IF_MSCD, PAPP_IF_MSCD_VER, sizeof(papp_if_mscd_t) },
@@ -30,6 +31,7 @@ const papp_if_mscd_t lx_if_mscd = {
     .state = mscd_state,
     .generation = mscd_generation,
     .clear_dirty = mscd_clear_dirty,
+    .events = mscd_events,
 };
 
 void lx_usbd_end_run(void) { }

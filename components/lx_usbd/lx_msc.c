@@ -25,6 +25,34 @@ static uint8_t *s_buf;
 static bool s_ejected, s_failed, s_write_pending, s_dirty;
 static uint32_t s_write_generation; /* all access is on the USB polling task */
 
+/* The host event log (MSCD v2): what the host actually sent, in order, so an app can tell
+ * a clean eject from a mere dismount or a pulled cable -- hosts differ in which SCSI they
+ * send for "eject", and the state bits alone cannot say. Kept across prepare/release (a
+ * mount/eject/remount bench reads the whole story); seq never resets while the launcher
+ * runs. Written on the USB polling task, read from the app's: whole-word copies only. */
+#define EVENTS 16
+static papp_mscd_event_t s_events[EVENTS];
+static uint32_t s_event_total;
+
+static void note_event(uint8_t kind, uint8_t a, uint8_t b, uint8_t c)
+{
+    papp_mscd_event_t *e = &s_events[s_event_total % EVENTS];
+    e->a = a; e->b = b; e->c = c; e->kind = kind;
+    e->seq = ++s_event_total;            /* seq last: a reader that sees it sees the rest */
+}
+
+void lx_msc_host_event(uint8_t kind) { note_event(kind, 0, 0, 0); }
+
+uint32_t lx_msc_events(papp_mscd_event_t *out, uint32_t max)
+{
+    uint32_t total = s_event_total;
+    if (!out || !max) return total;
+    uint32_t n = total < max ? total : max;
+    if (n > EVENTS) n = EVENTS;
+    for (uint32_t i = 0; i < n; i++) out[i] = s_events[(total - n + i) % EVENTS];
+    return total;
+}
+
 static void reset_state(void)
 {
     s_ejected = s_failed = s_write_pending = s_dirty = false;
@@ -99,6 +127,10 @@ void lx_msc_host_disconnected(void)
         s_write_pending = false;
         ++s_write_generation;
     }
+    /* Once per disappearance: the SD boot polls this while unmounted, and a log flooded
+     * with GONE would push the events that matter out of the ring. */
+    if (s_event_total && s_events[(s_event_total - 1) % EVENTS].kind != PAPP_MSCD_EV_GONE)
+        note_event(PAPP_MSCD_EV_GONE, 0, 0, 0);
 }
 
 static bool present(void) { return s_card || s_ram; }
@@ -132,11 +164,25 @@ void tud_msc_capacity_cb(uint8_t lun, uint32_t *count, uint16_t *size)
 
 bool tud_msc_start_stop_cb(uint8_t lun, uint8_t power, bool start, bool eject)
 {
-    (void)power;
     if (lun) return false;
-    if (eject && !start) s_ejected = true;
-    /* Don't allow a host to reload an explicitly ejected medium. */
+    note_event(PAPP_MSCD_EV_START_STOP, power, start, eject);
+    /* Any stop of the unit ends the presentation, load/eject bit or not: hosts differ in
+     * what "eject" sends (some set the bit, some only stop the unit, some power it down),
+     * and in every case the medium is no longer the host's to use. */
+    if (!start) s_ejected = true;
+    /* Don't allow a host to reload an ejected medium; presenting again is the app's
+     * stop()+start(), never the host's. */
     return !start || ready(lun);
+}
+
+bool tud_msc_prevent_allow_medium_removal_cb(uint8_t lun, uint8_t prohibit, uint8_t control)
+{
+    (void)control;
+    if (lun) return false;
+    /* Recorded, not acted on: allowing removal precedes an eject but also a plain dismount,
+     * and the medium stays ready until a START STOP actually stops the unit. */
+    note_event(PAPP_MSCD_EV_PREVENT_ALLOW, prohibit, 0, 0);
+    return true;
 }
 
 static int32_t transfer(uint8_t lun, uint32_t lba, uint32_t offset,
@@ -223,8 +269,12 @@ void tud_msc_write10_complete_cb(uint8_t lun)
 int32_t tud_msc_scsi_cb(uint8_t lun, uint8_t const cmd[16], void *buf, uint16_t size)
 {
     (void)buf; (void)size;
-    /* SYNCHRONIZE CACHE(10)/(16): there is no deferred write cache. */
-    if (cmd[0] == 0x35 || cmd[0] == 0x91) return ready(lun) ? 0 : -1;
+    /* SYNCHRONIZE CACHE(10)/(16): there is no deferred write cache. Recorded: it is the
+     * sign of a host flushing before a dismount or eject. */
+    if (cmd[0] == 0x35 || cmd[0] == 0x91) {
+        if (!lun) note_event(PAPP_MSCD_EV_SYNC_CACHE, 0, 0, 0);
+        return ready(lun) ? 0 : -1;
+    }
     tud_msc_set_sense(lun, SCSI_SENSE_ILLEGAL_REQUEST, 0x20, 0);
     return -1;
 }
