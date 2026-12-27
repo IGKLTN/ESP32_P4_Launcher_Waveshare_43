@@ -113,7 +113,10 @@ components/lx_loader/     App Manager: loader, relocation, imports, services (SY
                           client (USBH v3 includes isochronous transfers); MICR (lx_svc_mic.c) = exclusive onboard/USB microphone
                           capture, actual sample rate returned by open; PWR (lx_svc_pwr.c) = battery, charging back on at teardown; HIDD (components/lx_usbd, TinyUSB pinned) =
                           USB-C as the app's HID device: DevLink paused, the FS OTG takes PHY 0; a boot after a crash with it taken
-                          resets the USB units (RTC mark); IRQ (lx_svc_irq.c) = free header pins (bsp_app_gpio_mask per board) +
+                          resets the USB units (RTC mark); MSCD (same component, lx_msc.c backend shared with
+                          the isolated USB SD boot) = the port as a mass-storage drive on a RAM volume the app
+                          owns (docs/USB_DISK_PAPP.md, apps/usbdisk_test), state/generation/dirty for the host's
+                          writes and eject, stopped at teardown like HIDD, never together with it; IRQ (lx_svc_irq.c) = free header pins (bsp_app_gpio_mask per board) +
                           gptimers, interrupts on the app's core: GPIO line 1 = core 0, line 2 = core 1 (IDF's ISR service has line 0),
                           allocated/freed on a task pinned to the core; deferred (event ring, wait) or direct (app's PAPP_FAST code in
                           the ISR, FAST must be in SRAM); PAPP_IRQ_AWAKE = priority-1 spinner on the core (an idle core on a v1.x chip takes
@@ -208,6 +211,7 @@ apps/                     Test/demo apps (hello, libc_test, gfx_demo: DISP test,
                           ble_test: BLE test (--libc), args periph [secs]|scan [secs]|central [name] [secs]|hang;
                           periph = "gution-p4" for ESP32P4_Gution4_7project/tools/ble_client.py;
                           ppa_test: DISP v4 blit/fill self-check against a CPU model (--libc), exit code = failures;
+                          usbdisk_test: MSCD 4 MiB FAT16 RAM drive, state + root listing on screen;
                           espnow_test: ESPN between two boards (--libc), args info|pong [secs]|ping [count] [size]|
                           flood [secs] [size] (+ channel, enc, rate=N)|say text [n]|remote what mode level led [msg]|hang: run pong on one board, ping/flood on the other;
                           irq_test: IRQ test (--libc), args all|leave|hang [pin]: toggles a free pin (no wiring, it sees its own

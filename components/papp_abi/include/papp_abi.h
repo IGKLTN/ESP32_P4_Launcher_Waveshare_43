@@ -1219,6 +1219,50 @@ typedef struct {
     int     (*state)(void);                          /* PAPP_HIDD_* bits                     */
 } papp_if_hidd_t;
 
+/* ── MSCD interface ─────────────────────────────────────────────────────── */
+/* The board's USB device port as a USB mass-storage drive whose volume is a RAM buffer the app owns:
+ * the app formats it (a FAT superfloppy, say), start() takes the port from the launcher's own USB link
+ * (DevLink, gone from the computer until stop() or the app's end, as HIDD) and the computer sees a
+ * drive. The buffer must stay valid and untouched by the app from start() until stop() returns; the
+ * launcher's USB task copies blocks in and out synchronously, with no write-back cache, and stops the
+ * drive at the end of the app's run however it ends, before the app's memory is reclaimed. While the
+ * host has the volume mounted its filesystem is the host's: read the buffer back only after an eject
+ * (PAPP_MSCD_EJECTED) or stop(), unless a torn snapshot is acceptable. Full-speed USB, about 1 MB/s.
+ * One drive at a time, and never together with HIDD: the port is one or the other. */
+
+#define PAPP_IF_MSCD      PAPP_FOURCC('M', 'S', 'C', 'D')
+#define PAPP_IF_MSCD_VER  1
+
+typedef struct {
+    const char *manufacturer;            /* NULL: "P4 Launcher"                            */
+    const char *product;                 /* NULL: "RAM Disk"                               */
+    uint16_t    vid, pid;                /* 0: Espressif's 0x303A and a development PID   */
+    void       *volume;                  /* the app's buffer, kept valid until stop()      */
+    uint32_t    size;                    /* bytes, a multiple of 512, at least 512         */
+    uint8_t     read_only;               /* the host is told the drive cannot be written   */
+} papp_mscd_cfg_t;
+
+enum {                                   /* state()                                      */
+    PAPP_MSCD_RUNNING = 1,               /* the port is the app's drive                    */
+    PAPP_MSCD_MOUNTED = 2,               /* a host has set it up                           */
+    PAPP_MSCD_SUSPENDED = 4,             /* the host sleeps (or the cable has no data)     */
+    PAPP_MSCD_EJECTED = 8,               /* the host ejected it; it stays ejected          */
+    PAPP_MSCD_DIRTY = 16,                /* the host wrote since clear_dirty() / start()   */
+    PAPP_MSCD_WRITING = 32,              /* a WRITE10 command is in flight right now       */
+    PAPP_MSCD_FAILED = 64,               /* a block transfer failed; stop() and start anew */
+};
+
+typedef struct {
+    papp_iface_hdr_t hdr;
+    int      (*start)(const papp_mscd_cfg_t *cfg);  /* PAPP_E_OK, ARG, UNSUPPORTED, NOMEM, IO */
+    void     (*stop)(void);
+    int      (*state)(void);                        /* PAPP_MSCD_* bits                     */
+    /* Changes whenever the host writes (and when a write completes or is cut off): an app that
+     * polls it sees every write burst, even one it cleared the dirty bit during. */
+    uint32_t (*generation)(void);
+    void     (*clear_dirty)(void);                  /* acknowledge PAPP_MSCD_DIRTY          */
+} papp_if_mscd_t;
+
 /* ── IRQ interface ──────────────────────────────────────────────────────── */
 /* GPIO pins and hardware timers, with their interrupts on the core the app picks. Only the pins the board
  * leaves free (gpio_mask(): header and Grove pins; never the display, SD card, Wi-Fi chip or audio) can be

@@ -1,5 +1,5 @@
 /* The ESP32-S31's answers for lx_usbd.h: its USB controller is the host port, and the USB serial/JTAG port can't be
- * another device, so apps get no USB HID device (HIDD) and there is no USB SD card mode. */
+ * another device, so apps get no USB HID device (HIDD) or RAM drive (MSCD) and there is no USB SD card mode. */
 #include "lx_usbd.h"
 
 static int  hidd_start(const papp_hidd_cfg_t *cfg) { return PAPP_E_UNSUPPORTED; }
@@ -15,6 +15,21 @@ const papp_if_hidd_t lx_if_hidd = {
     .report = hidd_report,
     .leds = hidd_leds,
     .state = hidd_state,
+};
+
+static int  mscd_start(const papp_mscd_cfg_t *cfg) { return PAPP_E_UNSUPPORTED; }
+static void mscd_stop(void) { }
+static int  mscd_state(void) { return 0; }
+static uint32_t mscd_generation(void) { return 0; }
+static void mscd_clear_dirty(void) { }
+
+const papp_if_mscd_t lx_if_mscd = {
+    .hdr = { PAPP_IF_MSCD, PAPP_IF_MSCD_VER, sizeof(papp_if_mscd_t) },
+    .start = mscd_start,
+    .stop = mscd_stop,
+    .state = mscd_state,
+    .generation = mscd_generation,
+    .clear_dirty = mscd_clear_dirty,
 };
 
 void lx_usbd_end_run(void) { }
