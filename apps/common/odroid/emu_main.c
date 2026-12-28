@@ -22,6 +22,9 @@
 
 #include "odroid_audio.h"
 #include "odroid_settings.h"
+#ifdef PSX_OPTICAL_CD
+#include "psx_optical.h"
+#endif
 
 #ifndef EMU_STACK
 #define EMU_STACK 32768
@@ -60,7 +63,8 @@ int main(int argc, char **argv)
         static const char *const source_menu[] = {
             "Open image file", "Play physical CD (RAM saves only)", "Exit"
         };
-        int pick = papp_ui_menu(EMU_NAME, source_menu, 3, 0);
+        /* Asked only with a CD drive plugged in: everyone else goes straight to the browser */
+        int pick = psx_optical_present() ? papp_ui_menu(EMU_NAME, source_menu, 3, 0) : 0;
         if (pick < 0 || pick == 2) return 0;
         if (pick == 1) {
             strcpy(rom, "cdrom://usb");

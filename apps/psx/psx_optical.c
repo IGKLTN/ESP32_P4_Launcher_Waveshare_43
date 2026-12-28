@@ -158,6 +158,14 @@ static bool likely_optical(papp_usb_info_t *i) {
            strstr(i->product,"DVD") || strstr(i->product,"CD-ROM") ||
            strstr(i->product,"Optical"); /* named drive only, not a generic bridge */
 }
+bool psx_optical_present(void) {
+    const papp_if_usbh_t *host=papp_usbh();
+    if (!host || !host->list) return false;
+    papp_usb_info_t infos[SCAN_MAX]={0};
+    int count=host->list(infos,SCAN_MAX);
+    for (int i=0;i<count && i<SCAN_MAX;++i) if (likely_optical(&infos[i])) return true;
+    return false;
+}
 static bool parse_interface(psx_optical_t *cd,const uint8_t *b,unsigned len) {
     if (len<9 || b[0]!=9 || b[1]!=2 || ((unsigned)b[3]<<8|b[2])!=len) return false;
     bool found=false, current=false;

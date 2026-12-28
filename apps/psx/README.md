@@ -189,7 +189,7 @@ Where the time goes, and what would help (not done here):
 
 ### Experimental direct playback from USB optical CD
 
-The source picker offers **Open image file** (the ordinary image browser) and **Play physical CD (RAM saves only)**. Connect a single named USB optical CD/DVD drive and insert a readable PS1 CD. The existing USBH service lends the unmounted optical device until the app exits. The emulator uses its existing physical CD entry point and ordinary BIOS selection; no image file is made. A physical session's in-game memory card is in RAM and not persisted. Image-file saves and controls retain their existing behavior.
+With a CD drive plugged in, the app first asks for the source (without one it opens the image browser at once): **Open image file** (the ordinary image browser) and **Play physical CD (RAM saves only)**. Connect a single named USB optical CD/DVD drive and insert a readable PS1 CD. The existing USBH service lends the unmounted optical device until the app exits. The emulator uses its existing physical CD entry point and ordinary BIOS selection; no image file is made. A physical session's in-game memory card is in RAM and not persisted. Image-file saves and controls retain their existing behavior.
 
 This initial implementation supports a standard data track starting at LBA 0 and optional subsequent CD audio tracks. It uses ordinary MMC TOC and complete raw sectors, with strict BOT status/length verification. Discs needing unsupported physical subchannels, multi-session layout, or other inaccessible data are outside this implementation. There is no new disc authentication emulation, decryption or substitute sector data. Read failure/disconnect ends the physical session instead of retrying a failed read.
 

@@ -414,5 +414,8 @@ int main(void) {
     reset(GOOD);ui_pick=2;ui_picker_calls=ui_run_calls=0;
     assert(emu_test_main(1,argv)==0 && !ui_run_calls && !opened);
     puts("PASS exit from source menu performs no reads");
+    reset(NO_DRIVE);ui_pick=2;ui_picker_calls=ui_run_calls=0;
+    assert(emu_test_main(1,argv)==PAPP_EXIT_RELAUNCH && ui_run_calls==1 && ui_picker_calls==1 && !opened);
+    puts("PASS no drive: no source menu, straight to the image browser");
     return 0;
 }

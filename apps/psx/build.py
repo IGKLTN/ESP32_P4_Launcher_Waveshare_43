@@ -54,7 +54,7 @@ PER_FILE = {
     C + "libpcsxcore/mdec.c": ["-DPCSX_MDEC_RGB24"],
 }
 
-INCLUDES = [os.path.join(HERE, "compat"), C + "include", C + "frontend", C + "deps/libretro-common/include",
+INCLUDES = [os.path.join(HERE, "compat"), HERE, C + "include", C + "frontend", C + "deps/libretro-common/include",
             C + "deps/libchdr/deps/miniz-3.1.2", C + "deps/libchdr/include", C + "deps/libchdr/deps/lzma-26.02/include",
             C + "deps/libchdr/deps/zstd-1.5.7", "rv32rec", "unai", "spu", "vram", "mdec", "."]
 CFLAGS = ["-fomit-frame-pointer", "-include", os.path.join(HERE, "compat", "psx_regs.h")]

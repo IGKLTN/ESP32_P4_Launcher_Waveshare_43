@@ -14,4 +14,6 @@ uint32_t psx_optical_leadout(const psx_optical_t *cd);
 bool psx_optical_read(psx_optical_t *cd, uint32_t lba, void *frame);
 bool psx_optical_ready(psx_optical_t *cd);
 bool psx_optical_failed(void);
+/* A drive psx_optical_open would take is plugged in (its name only: nothing is sent to it). */
+bool psx_optical_present(void);
 #endif
