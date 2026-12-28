@@ -1236,7 +1236,7 @@ static void on_bat_switch(lv_event_t *ev)
     refresh_info();
 }
 
-/* Settings "360 MHz" (ESP32-S31) / "440 MHz" (7" with a v3.x chip), bsp_cpu_boost:
+/* Settings "360 MHz" (ESP32-S31) / "440 MHz" (P4 boards with a v3.x chip), bsp_cpu_boost:
  * NVS "cpuboost" = on, "cpub_try" = switched on and not yet run for 10 s.
  * An error restart, or a start that finds cpub_try, turns it off: a board that can't take it always comes back. */
 static void boost_save(bool on, bool trying)
@@ -2167,12 +2167,18 @@ static void build_settings(void)
     /* A board that can't tell whether a battery is fitted asks here (the 7": s_dx = 224 leaves room) */
     const bool bat_ask = (bsp_info()->caps & BSP_CAP_BATTERY_ASK) && s_dx >= 200;
     /* ... and one with a faster CPU speed has its switch there (the 7" with a v3.x chip: both) */
-    const bool boost = bsp_cpu_boost_mhz() && s_dx >= 200;
+    const bool boost = bsp_cpu_boost_mhz() != 0;
+    const bool tight = boost && s_dx < 200;         /* 4.3", 3.5": no icon, the row moves left */
     const bool both = bat_ask && boost;             /* the row moves together, with a shorter app name */
-    const int auto_w = both ? 176 : bat_ask || boost ? 280 : 280 + s_dx;
-    const int bat_x = both ? 596 : 760, boost_x = both ? 778 : 760;
-    lv_obj_set_pos(at, both ? 294 : 330, 14);
-    lv_obj_set_pos(s_auto_btn, both ? 408 : 460, 6);
+    const int auto_w = both ? 176 : tight ? 176 + s_dx : bat_ask || boost ? 280 : 280 + s_dx;
+    const int bat_x = both ? 596 : 760, boost_x = both ? 778 : tight ? 554 + s_dx : 760;
+    if (tight) {
+        lv_obj_add_flag(di, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_x(dt, 18);
+        lv_obj_set_x(s_dev_switch, 186);
+    }
+    lv_obj_set_pos(at, both ? 294 : tight ? 252 : 330, 14);
+    lv_obj_set_pos(s_auto_btn, both ? 408 : tight ? 366 : 460, 6);
     lv_obj_set_size(s_auto_btn, auto_w, 40);
     lv_obj_set_style_bg_color(s_auto_btn, C_BLUE, 0);
     lv_obj_set_style_outline_width(s_auto_btn, 3, LV_STATE_FOCUSED);
@@ -2201,7 +2207,7 @@ static void build_settings(void)
         snprintf(mhz, sizeof(mhz), LV_SYMBOL_CHARGE " %d MHz", bsp_cpu_boost_mhz());
         lv_obj_set_pos(label(dev, &lv_font_montserrat_20, C_TEXT, mhz), boost_x, 14);
         s_boost_switch = lv_switch_create(dev);
-        lv_obj_set_pos(s_boost_switch, boost_x + (both ? 126 : 128), 10);
+        lv_obj_set_pos(s_boost_switch, boost_x + (both || tight ? 126 : 128), 10);
         lv_obj_set_style_bg_color(s_boost_switch, C_BLUE, LV_PART_INDICATOR | LV_STATE_CHECKED);
         lv_obj_set_style_outline_width(s_boost_switch, 3, LV_STATE_FOCUSED);
         lv_obj_set_style_outline_color(s_boost_switch, C_ACCENT, LV_STATE_FOCUSED);

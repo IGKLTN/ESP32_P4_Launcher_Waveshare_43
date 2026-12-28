@@ -181,9 +181,10 @@ python tools\perf_bench.py report                         # the table again from
 
 ## The v3.x chip at 440 MHz (Settings switch, off by default; 24 Dec 2026)
 
-`boards/guition_p4_7/board/board_clock.c`, `bsp_cpu_boost()`: the CPU's PLL at 40 MHz x 11 instead of x 10, switched while
+`components/bsp/board/bsp_clock_p4v3.c`, `bsp_cpu_boost()`: the CPU's PLL at 40 MHz x 11 instead of x 10, switched while
 running. ESP-IDF and the chip's data sheet stop at 400 MHz, so this is overclocking: tested on one 7" v3 board, on a desk.
-`guition_p4_7_v3` only; the 4.3" v3 and the Waveshare 3.5" were not tried and have no switch.
+Since 28 Dec 2026 every board with a v3.x chip has the switch: `guition_p4_7_v3`, `guition_p4_43_v3`, `waveshare_p4_35`. A new
+v3 board adds the file in its `board/CMakeLists.txt`. The 4.3" v3 and the Waveshare 3.5" were not tried at 440 MHz yet.
 
 | | 400 MHz | 440 MHz | change |
 |---|---|---|---|

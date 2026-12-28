@@ -1,12 +1,13 @@
 /*
- * Settings "440 MHz" (rev v3.x chips only: built by guition_p4_7_v3): the CPU above ESP-IDF's 400 MHz, switched while
- * running. Measurements: docs/BENCHMARK_V1_V3.md.
+ * Settings "440 MHz" on every board with a rev v3.x chip (compiled into each of them, as bsp_board_table.c is; not for
+ * v1.x chips): the CPU above ESP-IDF's 400 MHz, switched while running. Measurements: docs/BENCHMARK_V1_V3.md.
  *
  * CPU clock = CPLL = 40 MHz * div. Flash (SPLL), PSRAM (MPLL) and the peripherals don't use the CPLL. The memory / system
  * and APB buses follow the CPU: 220 / 110 MHz, ESP-IDF's limits are 200 / 100. The core voltage stays under the chip's
  * own control (CONFIG_ESP_ENABLE_PVT).
  */
 #include "bsp.h"
+#include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "esp_attr.h"
 #include "esp_cpu.h"
@@ -19,7 +20,7 @@
 #include "hal/regi2c_ctrl_ll.h"
 
 #define BOOST_DIV   11          /* 40 MHz * 11 */
-#define STOCK_DIV   10
+#define STOCK_DIV   (CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ / 40)     /* 10; the Waveshare 3.5"'s own build: 9 */
 
 static const char *TAG = "board";
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
