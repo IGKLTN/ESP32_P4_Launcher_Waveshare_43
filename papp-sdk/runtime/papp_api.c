@@ -24,6 +24,7 @@ papp_import_t __papp_imports[] = {
     { PAPP_IF_CAM, 1, PAPP_IMPORT_OPTIONAL, 0 },             /* camera (0.39+, boards with one) */
     { PAPP_IF_ESPN, 1, PAPP_IMPORT_OPTIONAL, 0 },            /* ESP-NOW (0.39+, a C6 with launcher firmware) */
     { PAPP_IF_MICR, PAPP_IF_MICR_VER, PAPP_IMPORT_OPTIONAL, 0 }, /* microphone capture */
+    { PAPP_IF_MSCD, 1, PAPP_IMPORT_OPTIONAL, 0 },            /* USB drive on a RAM volume */
 };
 
 #define SYS ((const papp_if_sys_t *)__papp_imports[0].iface)
@@ -44,6 +45,7 @@ papp_import_t __papp_imports[] = {
 #define CAM  ((const papp_if_cam_t *)__papp_imports[15].iface)
 #define ESPN ((const papp_if_espn_t *)__papp_imports[16].iface)
 #define MICR ((const papp_if_micr_t *)__papp_imports[17].iface)
+#define MSCD ((const papp_if_mscd_t *)__papp_imports[18].iface)
 
 const papp_if_sys_t *papp_if_sys(void) { return SYS; }
 const papp_if_mem_t *papp_if_mem(void) { return MEM; }
@@ -389,6 +391,7 @@ size_t papp_mic_read(papp_mic_stream_t *s, int16_t *mono, size_t frames, uint32_
 void papp_mic_close(papp_mic_stream_t *s) { if (MICR && s) MICR->close(s); }
 const papp_if_pwr_t *papp_pwr(void) { return PWR; }
 const papp_if_hidd_t *papp_hidd(void) { return HIDD; }
+const papp_if_mscd_t *papp_mscd(void) { return MSCD; }
 const papp_if_irq_t  *papp_irq(void)  { return IRQ; }
 const papp_if_codc_t *papp_codc(void) { return CODC; }
 const papp_if_cam_t  *papp_cam(void)  { return CAM; }

@@ -1070,6 +1070,7 @@ static const papp_iface_hdr_t *const s_registry[] = {
     &lx_if_usbh.hdr,
     &lx_if_pwr.hdr,
     &lx_if_hidd.hdr,
+    &lx_if_mscd.hdr,
     &lx_if_irq.hdr,
     &lx_if_codc.hdr,
     &lx_if_cam.hdr,

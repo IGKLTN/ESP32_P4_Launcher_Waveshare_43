@@ -304,6 +304,10 @@ const papp_if_usbh_t *papp_usbh(void);
 const papp_if_pwr_t *papp_pwr(void);
 /* The USB HID device (papp_abi.h has the calls): NULL on launchers and boards without it. */
 const papp_if_hidd_t *papp_hidd(void);
+/* The USB mass-storage drive on a RAM volume the app owns (papp_abi.h has the calls and the
+ * contract): NULL on launchers and boards without it. The volume must stay valid until stop()
+ * or the app's end; read it back after an eject or stop(). */
+const papp_if_mscd_t *papp_mscd(void);
 
 /* GPIO pins, hardware timers and their interrupts (papp_abi.h has the calls and the rules for a direct
  * handler): NULL on launchers before 0.35. A deferred interrupt is taken with wait(), or with

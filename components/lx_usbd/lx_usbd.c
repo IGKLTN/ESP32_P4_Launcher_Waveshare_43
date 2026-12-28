@@ -12,6 +12,10 @@
  * resets both units and puts the PHY back before anything uses them.
  *
  * Reports wait in a queue and the TinyUSB task sends them one per frame, in order.
+ *
+ * MSCD takes the same port the same way, as a mass-storage drive on a RAM volume the app
+ * owns (lx_msc.c); the TinyUSB task then only runs the MSC callbacks. The isolated USB SD
+ * boot reuses that backend on the card, driven by its caller instead of the task.
  */
 #include "lx_usbd.h"
 #include "lx_devlink.h"
@@ -52,7 +56,8 @@ static const uint8_t s_msc_config[] = {
     TUD_CONFIG_DESCRIPTOR(1, 1, 0, TUD_CONFIG_DESC_LEN + TUD_MSC_DESC_LEN, 0, 100),
     TUD_MSC_DESCRIPTOR(0, 0, 0x01, 0x81, 64),
 };
-static bool s_msc_running;
+static bool s_msc_running;                      /* the isolated USB SD boot's drive */
+static volatile bool s_mscd_running;            /* an app's RAM drive (MSCD) */
 static char s_manufacturer[32], s_product[32], s_serial[13];
 static uint8_t s_boot_id;
 static volatile uint8_t s_leds;
@@ -133,6 +138,7 @@ static void usb_task(void *arg)
     int64_t last_sent = 0;
     while (!s_task_quit) {
         tud_task_ext(1, false);
+        if (!s_queue) continue;                    /* MSCD first: no HID queue, callbacks are the work */
         if (!tud_mounted()) {
             xQueueReset(s_queue);
             have = false;
@@ -159,11 +165,13 @@ static void usb_task(void *arg)
     vTaskDelete(NULL);
 }
 
-/* ── HIDD ── */
+/* ── taking the port (HIDD and MSCD share this) ── */
 
-static void hidd_stop(void)
+/* Gives the port back: disconnect, stop the TinyUSB task (so no callback can still be
+ * copying into an app's volume), reset the OTG controller, PHY back to serial/JTAG,
+ * DevLink resumed. The caller clears its own running flag. */
+static void port_stop(void)
 {
-    if (!s_running) return;
     tud_disconnect();
     vTaskDelay(pdMS_TO_TICKS(20));
     s_task_quit = true;
@@ -176,45 +184,23 @@ static void hidd_stop(void)
     phy_to_jtag();
     reset_otg_fs();                                 /* nothing of the app's device left running */
     s_dirty = 0;
-    s_running = false;
     lx_devlink_pause(false);
-    s_leds = 0;
     ESP_LOGI(TAG, "USB-C back to the launcher");
 }
 
-static int hidd_start(const papp_hidd_cfg_t *cfg)
+/* Takes the port for the app's device: identity strings and ids set, DevLink paused, the
+ * RTC mark left, TinyUSB running on the FS OTG controller in its task. The configuration
+ * descriptor is the caller's (s_config for HID, s_msc_config for MSC). */
+static int port_start(const char *manufacturer, const char *product, uint16_t vid, uint16_t pid,
+                      uint16_t default_pid)
 {
-#if !CONFIG_IDF_TARGET_ESP32P4
-    (void)cfg;
-    return PAPP_E_UNSUPPORTED;
-#else
-    if (s_msc_running) return PAPP_E_UNSUPPORTED;
-    if (!cfg || !cfg->report_desc || !cfg->report_desc_len || cfg->report_desc_len > REPORT_DESC_MAX) return PAPP_E_ARG;
-    if (s_running) hidd_stop();
-    memcpy(s_report_desc, cfg->report_desc, cfg->report_desc_len);
-    s_report_desc_len = cfg->report_desc_len;
-    s_boot_id = cfg->boot_keyboard_id;
-    snprintf(s_manufacturer, sizeof(s_manufacturer), "%s", cfg->manufacturer ? cfg->manufacturer : "P4 Launcher");
-    snprintf(s_product, sizeof(s_product), "%s", cfg->product ? cfg->product : "P4 Launcher app");
-    s_device.idVendor = cfg->vid ? cfg->vid : 0x303A;
-    s_device.idProduct = cfg->pid ? cfg->pid : 0x82F0;
+    snprintf(s_manufacturer, sizeof(s_manufacturer), "%s", manufacturer ? manufacturer : "P4 Launcher");
+    snprintf(s_product, sizeof(s_product), "%s", product ? product : "P4 Launcher app");
+    s_device.idVendor = vid ? vid : 0x303A;
+    s_device.idProduct = pid ? pid : default_pid;
     uint8_t mac[6] = { 0 };
     esp_read_mac(mac, ESP_MAC_BASE);
     snprintf(s_serial, sizeof(s_serial), "%02X%02X%02X%02X%02X%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-    const uint8_t config[] = {
-        TUD_CONFIG_DESCRIPTOR(1, 1, 0, sizeof(s_config), TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 100),
-        TUD_HID_DESCRIPTOR(0, 0, s_boot_id ? HID_ITF_PROTOCOL_KEYBOARD : HID_ITF_PROTOCOL_NONE, 0, EP_HID, 16, 1),
-    };
-    memcpy(s_config, config, sizeof(s_config));
-    /* the report descriptor's length, which the macro took as a constant: bytes 7..8 of the HID descriptor */
-    uint8_t *hid = s_config + TUD_CONFIG_DESC_LEN + 9;
-    hid[7] = (uint8_t)(s_report_desc_len & 0xFF);
-    hid[8] = (uint8_t)(s_report_desc_len >> 8);
-    if (s_boot_id) s_config[TUD_CONFIG_DESC_LEN + 6] = HID_SUBCLASS_BOOT;   /* the interface's subclass */
-
-    if (!s_queue) s_queue = xQueueCreate(128, sizeof(report_t));
-    if (!s_queue) return PAPP_E_NOMEM;
-    xQueueReset(s_queue);
     usb_phy_config_t phy = {
         .controller = USB_PHY_CTRL_OTG,
         .target = USB_PHY_TARGET_INT,
@@ -250,6 +236,47 @@ static int hidd_start(const papp_hidd_cfg_t *cfg)
         lx_devlink_pause(false);
         return PAPP_E_NOMEM;
     }
+    return PAPP_E_OK;
+}
+
+/* ── HIDD ── */
+
+static void hidd_stop(void)
+{
+    if (!s_running) return;
+    port_stop();
+    s_running = false;
+    s_leds = 0;
+}
+
+static int hidd_start(const papp_hidd_cfg_t *cfg)
+{
+#if !CONFIG_IDF_TARGET_ESP32P4
+    (void)cfg;
+    return PAPP_E_UNSUPPORTED;
+#else
+    if (s_msc_running || s_mscd_running) return PAPP_E_UNSUPPORTED;
+    if (!cfg || !cfg->report_desc || !cfg->report_desc_len || cfg->report_desc_len > REPORT_DESC_MAX) return PAPP_E_ARG;
+    if (s_running) hidd_stop();
+    memcpy(s_report_desc, cfg->report_desc, cfg->report_desc_len);
+    s_report_desc_len = cfg->report_desc_len;
+    s_boot_id = cfg->boot_keyboard_id;
+    const uint8_t config[] = {
+        TUD_CONFIG_DESCRIPTOR(1, 1, 0, sizeof(s_config), TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 100),
+        TUD_HID_DESCRIPTOR(0, 0, s_boot_id ? HID_ITF_PROTOCOL_KEYBOARD : HID_ITF_PROTOCOL_NONE, 0, EP_HID, 16, 1),
+    };
+    memcpy(s_config, config, sizeof(s_config));
+    /* the report descriptor's length, which the macro took as a constant: bytes 7..8 of the HID descriptor */
+    uint8_t *hid = s_config + TUD_CONFIG_DESC_LEN + 9;
+    hid[7] = (uint8_t)(s_report_desc_len & 0xFF);
+    hid[8] = (uint8_t)(s_report_desc_len >> 8);
+    if (s_boot_id) s_config[TUD_CONFIG_DESC_LEN + 6] = HID_SUBCLASS_BOOT;   /* the interface's subclass */
+
+    if (!s_queue) s_queue = xQueueCreate(128, sizeof(report_t));
+    if (!s_queue) return PAPP_E_NOMEM;
+    xQueueReset(s_queue);
+    int r = port_start(cfg->manufacturer, cfg->product, cfg->vid, cfg->pid, 0x82F0);
+    if (r != PAPP_E_OK) return r;
     s_running = true;
     return PAPP_E_OK;
 #endif
@@ -286,15 +313,76 @@ const papp_if_hidd_t lx_if_hidd = {
     .state = hidd_state,
 };
 
+/* ── MSCD ── */
+
+static void mscd_stop(void)
+{
+    if (!s_mscd_running) return;
+    port_stop();                                    /* the USB task is dead: no copy can race */
+    s_mscd_running = false;
+    lx_msc_release();                               /* the app may free its volume now */
+}
+
+static int mscd_start(const papp_mscd_cfg_t *cfg)
+{
+#if !CONFIG_IDF_TARGET_ESP32P4
+    (void)cfg;
+    return PAPP_E_UNSUPPORTED;
+#else
+    if (s_msc_running || s_running) return PAPP_E_UNSUPPORTED;
+    if (!cfg || !cfg->volume || cfg->size < 512 || cfg->size % 512) return PAPP_E_ARG;
+    if (s_mscd_running) mscd_stop();
+    if (lx_msc_prepare_ram(cfg->volume, cfg->size, cfg->read_only,
+                           cfg->manufacturer, cfg->product) != ESP_OK) return PAPP_E_ARG;
+    /* The SD drive's PID: a drive is a drive to the host, and Windows must not reuse the
+     * HID mode's cached driver for it (docs/USB_SD_STORAGE.md). */
+    s_mscd_running = true;                          /* before the task: enumeration asks at once */
+    int r = port_start(cfg->manufacturer, cfg->product ? cfg->product : "RAM Disk",
+                       cfg->vid, cfg->pid, 0x82F1);
+    if (r != PAPP_E_OK) {
+        s_mscd_running = false;
+        lx_msc_release();
+        return r;
+    }
+    return PAPP_E_OK;
+#endif
+}
+
+static int mscd_state(void)
+{
+    if (!s_mscd_running) return 0;
+    int s = PAPP_MSCD_RUNNING;
+    if (tud_mounted()) s |= PAPP_MSCD_MOUNTED;
+    if (tud_suspended()) s |= PAPP_MSCD_SUSPENDED;
+    if (lx_msc_ejected()) s |= PAPP_MSCD_EJECTED;
+    if (lx_msc_dirty()) s |= PAPP_MSCD_DIRTY;
+    uint32_t generation;
+    bool failed;
+    if (lx_msc_activity(&generation, &failed)) s |= PAPP_MSCD_WRITING;
+    if (failed) s |= PAPP_MSCD_FAILED;
+    return s;
+}
+
+const papp_if_mscd_t lx_if_mscd = {
+    .hdr = { PAPP_IF_MSCD, PAPP_IF_MSCD_VER, sizeof(papp_if_mscd_t) },
+    .start = mscd_start,
+    .stop = mscd_stop,
+    .state = mscd_state,
+    .generation = lx_msc_generation,
+    .clear_dirty = lx_msc_clear_dirty,
+    .events = lx_msc_events,
+};
+
 void lx_usbd_end_run(void)
 {
     if (s_running) hidd_stop();
+    if (s_mscd_running) mscd_stop();
 }
 
 /* Isolated native boot: no DevLink task or PAPP is started. */
 esp_err_t lx_usbd_msc_start(sdmmc_card_t *card)
 {
-    if (s_running || s_msc_running) return ESP_ERR_INVALID_STATE;
+    if (s_running || s_msc_running || s_mscd_running) return ESP_ERR_INVALID_STATE;
     esp_err_t err = lx_msc_prepare(card);
     if (err != ESP_OK) return err;
     usb_phy_config_t phy = {
@@ -357,16 +445,33 @@ void lx_usbd_msc_stop(void)
 
 /* ── TinyUSB's callbacks ── */
 
-/* Handle unmount even if another mount is processed in the same poll.
- * Never confuse a disconnect or reset with an explicit host eject. */
+/* The host lifecycle, for the MSCD event log: what the host did around the SCSI commands.
+ * Handle unmount even if another mount is processed in the same poll, and never confuse a
+ * disconnect or reset with an explicit host eject. */
+void tud_mount_cb(void)
+{
+    if (s_msc_running || s_mscd_running) lx_msc_host_event(PAPP_MSCD_EV_MOUNT);
+}
+
+void tud_suspend_cb(bool remote_wakeup_en)
+{
+    (void)remote_wakeup_en;
+    if (s_msc_running || s_mscd_running) lx_msc_host_event(PAPP_MSCD_EV_SUSPEND);
+}
+
+void tud_resume_cb(void)
+{
+    if (s_msc_running || s_mscd_running) lx_msc_host_event(PAPP_MSCD_EV_RESUME);
+}
+
 void tud_umount_cb(void)
 {
-    if (s_msc_running) lx_msc_host_disconnected();
+    if (s_msc_running || s_mscd_running) lx_msc_host_disconnected();
 }
 
 
 const uint8_t *tud_descriptor_device_cb(void) { return (const uint8_t *)&s_device; }
-const uint8_t *tud_descriptor_configuration_cb(uint8_t index) { (void)index; return s_msc_running ? s_msc_config : s_config; }
+const uint8_t *tud_descriptor_configuration_cb(uint8_t index) { (void)index; return (s_msc_running || s_mscd_running) ? s_msc_config : s_config; }
 const uint8_t *tud_hid_descriptor_report_cb(uint8_t itf) { (void)itf; return s_report_desc; }
 
 const uint16_t *tud_descriptor_string_cb(uint8_t index, uint16_t langid)
