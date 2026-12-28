@@ -867,7 +867,7 @@ Set `PAPP_DEVLINK_TOKEN` to avoid putting the PIN in shell history; the tool pro
 | Group | Commands |
 |---|---|
 | Files | `ls` `stat` `put` `get` `rm` `mkdir` `mv` |
-| Running | `deploy` `run` `stop` `status` `log` |
+| Running | `deploy` `run` `run-ram` `stop` `status` `log` |
 | Device | `info` `reboot` `shot` |
 | Crashes | `crash` `crash-clear` |
 | Input | `input state [--watch 10]`, `input pad`, `input key`, `input text` |
@@ -877,6 +877,19 @@ Set `PAPP_DEVLINK_TOKEN` to avoid putting the PIN in shell history; the tool pro
 ```powershell
 python tools/papp_dev.py --port COM9 deploy app.papp --inject 500:pad:A --inject 900:text:hi
 ```
+
+`run-ram` streams a PAPP2 from the host into temporary PSRAM and starts it without writing the package to the
+SD card. It works over serial or authenticated TCP DevLink:
+
+```sh
+python tools/papp_dev.py --port /dev/ttyUSB0 run-ram build/apps/hello/hello.papp
+python tools/papp_dev.py --host 192.168.1.50 --token 123456 run-ram build/apps/hello/hello.papp
+```
+
+The transfer is CRC checked, limited to 32 MiB, and discarded by the app loader after startup/teardown. The
+board needs enough free PSRAM for the incoming package and the app's loaded image at startup. This bypasses
+the SD card for the PAPP binary; app assets and other files still need to be available through their usual
+filesystem paths.
 
 Touch can't be injected, so touch paths still need a person.
 

@@ -35,6 +35,10 @@ enum {
     DL_RUN         = 0x30,   /* path \0 arg1 \0 ...                              */
     DL_STOP        = 0x31,   /* [u32 grace_ms]                                   */
     DL_STATUS      = 0x32,   /*                               -> JSON            */
+    DL_RAM_BEGIN   = 0x33,   /* u32 size, u32 crc32, display-name \0             */
+    DL_RAM_DATA    = 0x34,   /* bytes                        -> u32 total        */
+    DL_RAM_END     = 0x35,   /* arg1 \0 ...; verify and launch directly from RAM */
+    DL_RAM_ABORT   = 0x36,   /* abandon an in-progress RAM-run transfer           */
     DL_REBOOT      = 0x40,
     DL_CRASH       = 0x41,   /*                               -> JSON            */
     DL_CRASH_CLEAR = 0x42,
