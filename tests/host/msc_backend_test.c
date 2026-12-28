@@ -48,6 +48,9 @@ int main(void)
     seq=next;
     lx_msc_host_disconnected();
     assert(!lx_msc_activity(&next,&failed) && next==seq);
+    /* The card: a stop without the eject bit (spin-down, sleep) is no eject. */
+    assert(tud_msc_start_stop_cb(0,0,false,false));
+    assert(!lx_msc_ejected()&&tud_msc_test_unit_ready_cb(0));
     assert(tud_msc_start_stop_cb(0,0,false,true));
     assert(lx_msc_ejected()&&!tud_msc_test_unit_ready_cb(0));
     assert(tud_msc_write10_cb(0,0,0,src,512)==-1);

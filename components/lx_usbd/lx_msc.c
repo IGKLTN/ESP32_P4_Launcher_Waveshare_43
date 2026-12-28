@@ -166,10 +166,11 @@ bool tud_msc_start_stop_cb(uint8_t lun, uint8_t power, bool start, bool eject)
 {
     if (lun) return false;
     note_event(PAPP_MSCD_EV_START_STOP, power, start, eject);
-    /* Any stop of the unit ends the presentation, load/eject bit or not: hosts differ in
-     * what "eject" sends (some set the bit, some only stop the unit, some power it down),
-     * and in every case the medium is no longer the host's to use. */
-    if (!start) s_ejected = true;
+    /* An app's RAM volume: any stop of the unit ends the presentation, load/eject bit or not
+     * (hosts differ in what "eject" sends). The SD card: only a stop with the eject bit. A host
+     * may stop a disk just to spin it down (idle, sleep) and use it again afterwards, and an
+     * eject restarts the board into the launcher, which mounts the card itself. */
+    if (!start && (eject || s_ram)) s_ejected = true;
     /* Don't allow a host to reload an ejected medium; presenting again is the app's
      * stop()+start(), never the host's. */
     return !start || ready(lun);

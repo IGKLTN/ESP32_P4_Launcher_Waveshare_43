@@ -21,7 +21,8 @@ Contract, in short (the header is the reference):
   mounted / suspended / ejected / dirty / writing / failed; `generation()` changes on every
   host write burst; `clear_dirty()` acknowledges the dirty bit.
 - Ejected means the host stopped the unit: a SCSI START STOP UNIT with start=0, with or
-  without the load/eject bit (hosts differ in what their "eject" sends). It stays ejected
+  without the load/eject bit (hosts differ in what their "eject" sends; the USB SD mode, on the same
+  backend, still wants the eject bit). It stays ejected
   until the app's `stop()` + `start()`; the host cannot reload it. A mere volume dismount,
   an allow-removal, a cache sync or a vanished host (cable pulled, port reset) is not an
   eject and the medium stays ready. `events()` (interface v2, guard on `hdr.version`)

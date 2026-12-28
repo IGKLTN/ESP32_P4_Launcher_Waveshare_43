@@ -116,7 +116,7 @@ components/lx_loader/     App Manager: loader, relocation, imports, services (SY
                           resets the USB units (RTC mark); MSCD (same component, lx_msc.c backend shared with
                           the isolated USB SD boot) = the port as a mass-storage drive on a RAM volume the app
                           owns (docs/USB_DISK_PAPP.md, apps/usbdisk_test), state/generation/dirty for the host's
-                          writes, ejected on any START STOP start=0, events() host log (v2), stopped at teardown like HIDD, never together with it; IRQ (lx_svc_irq.c) = free header pins (bsp_app_gpio_mask per board) +
+                          writes, ejected on any START STOP start=0 (the SD card only with the eject bit), events() host log (v2), stopped at teardown like HIDD, never together with it; IRQ (lx_svc_irq.c) = free header pins (bsp_app_gpio_mask per board) +
                           gptimers, interrupts on the app's core: GPIO line 1 = core 0, line 2 = core 1 (IDF's ISR service has line 0),
                           allocated/freed on a task pinned to the core; deferred (event ring, wait) or direct (app's PAPP_FAST code in
                           the ISR, FAST must be in SRAM); PAPP_IRQ_AWAKE = priority-1 spinner on the core (an idle core on a v1.x chip takes
